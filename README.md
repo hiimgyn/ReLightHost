@@ -6,11 +6,11 @@
 
 ReLightHost is a desktop audio host for loading external plugins into a linear chain, routing live audio through them, and managing the whole session from a native Tauri app.
 
+[![Downloads](https://img.shields.io/github/downloads/hiimgyn/ReLightHost/total?style=for-the-badge&color=0d7adf&label=downloads)](https://github.com/hiimgyn/ReLightHost/releases)
 [![Version](https://img.shields.io/github/v/release/hiimgyn/ReLightHost?style=for-the-badge&color=9b72cf&label=version)](https://github.com/hiimgyn/ReLightHost/releases/latest)
 [![Platform](https://img.shields.io/badge/platform-Windows-0d7adf?style=for-the-badge)](https://github.com/hiimgyn/ReLightHost/releases)
 [![Rust](https://img.shields.io/badge/rust-1.77%2B-orange?style=for-the-badge&logo=rust&logoColor=white)](https://www.rust-lang.org)
 [![Tauri](https://img.shields.io/badge/tauri-2.x-24c8db?style=for-the-badge&logo=tauri&logoColor=white)](https://tauri.app)
-[![Downloads](https://img.shields.io/github/downloads/hiimgyn/ReLightHost/total?style=for-the-badge&color=0d7adf&label=downloads)](https://github.com/hiimgyn/ReLightHost/releases)
 
 </div>
 

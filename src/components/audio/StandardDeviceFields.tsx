@@ -1,4 +1,4 @@
-import { Form, Select } from 'antd';
+import { Checkbox, Form, Select } from 'antd';
 import type { AudioDeviceInfo } from '../../lib/types';
 import { DeviceOption } from './audioDeviceDisplay';
 import { useTranslation } from '../../i18n';
@@ -25,6 +25,9 @@ export default function StandardDeviceFields({ inputDevices, outputDevices }: St
             </Select.Option>
           ))}
         </Select>
+      </Form.Item>
+      <Form.Item name="followDefaultInput" valuePropName="checked" style={{ marginTop: -16 }}>
+        <Checkbox>{t('audioSettings.followDefaultInput')}</Checkbox>
       </Form.Item>
 
       <Form.Item label={t('audioSettings.standardVirtualOutputLabel')} name="virtualOutputDevice">
@@ -55,6 +58,9 @@ export default function StandardDeviceFields({ inputDevices, outputDevices }: St
             </Select.Option>
           ))}
         </Select>
+      </Form.Item>
+      <Form.Item name="followDefaultOutput" valuePropName="checked" style={{ marginTop: -8 }}>
+        <Checkbox>{t('audioSettings.followDefaultOutput')}</Checkbox>
       </Form.Item>
     </>
   );

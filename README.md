@@ -24,7 +24,7 @@ The app is centered around a drag-and-drop signal chain, a searchable plugin lib
 
 VST3, VST2, and CLAP hosting are all implemented as raw FFI against each format's native ABI — no host-side SDK dependency for any of the three. Plugin GUI windows embed natively (Win32 `HWND`, cross-process where relevant) instead of any web-based or remote-rendered approach.
 
-> **Platform note:** the audio/plugin-hosting backend (ASIO/WASAPI via CPAL, VST3/VST2/CLAP hosting, native GUI embedding) is Windows-only today. The project builds on other platforms but plugin hosting is stubbed out there.
+> **Platform note:** ReLightHost is Windows-only. The audio backend (WASAPI and ASIO), VST3/VST2/CLAP hosting and native GUI embedding all use Win32 directly; other platforms are not supported or tested.
 
 ---
 
@@ -38,7 +38,10 @@ VST3, VST2, and CLAP hosting are all implemented as raw FFI against each format'
 | Native GUI support | Open plugin editors in native windows when the plugin exposes one |
 | Crash resilience | Plugin scanning runs in a child process, panics inside a plugin call bypass that plugin, and after an unclean exit the app names the plugin that was loaded (see [Crash Resilience](#crash-resilience)) |
 | Audio routing | Select input/output devices, monitor live audio, and toggle hardware loopback |
-| Real-time meters | Live VU meter plus CPU and RAM monitoring in the app footer |
+| Real-time meters | Live VU meter, LUFS loudness, xrun counter, CPU and RAM monitoring in the app footer |
+| Per-plugin controls | Wet/dry mix and output gain, click-free bypass that keeps the chain's latency constant, A/B compare, named presets, `.vstpreset` import, generic parameter panel with the plugin's own value text |
+| Tempo | Host BPM with tap tempo, sent to every plugin's transport |
+| Remote control | Global hotkeys and MIDI (CC / note / program change, with learn) for mute, bypass and plugin parameters |
 | Session restore | Restore audio settings and plugin state on launch |
 | Auto-save | Structural chain changes are persisted automatically |
 | System tray | Minimize to tray, restore from the tray, and a full iconized tray menu (mute/monitor-output toggles reflect live state, one-click Reload Audio) |
@@ -79,7 +82,8 @@ VST3, VST2, and CLAP hosting are all implemented as raw FFI against each format'
 | Technology | Role |
 |---|---|
 | Tauri 2 | Desktop shell and IPC bridge |
-| CPAL | Cross-platform audio I/O (ASIO/WASAPI on Windows) |
+| windows (WASAPI) | Shared and exclusive-mode audio I/O, device notifications |
+| asio-sys | ASIO driver I/O |
 | vst3-rs | VST3 hosting bindings |
 | Raw FFI (no crate) | VST2 hosting — direct `AEffect`/dispatcher ABI, no SDK dependency |
 | Raw FFI (no crate) | CLAP hosting — direct C ABI, no SDK dependency |
@@ -103,7 +107,8 @@ VST3, VST2, and CLAP hosting are all implemented as raw FFI against each format'
 - pnpm 9+
 - Rust stable 1.77+
 - Tauri CLI v2
-- Windows only: Visual Studio Build Tools with the C++ workload
+- Visual Studio Build Tools with the C++ workload
+- LLVM (libclang) and the Steinberg ASIO SDK — see [Audio Notes](#audio-notes)
 
 ### Install and Run
 
@@ -143,9 +148,11 @@ pnpm tauri build
 
 ## Audio Notes
 
-ReLightHost uses CPAL for device I/O. On Windows, ASIO is the lowest-latency path when available, while WASAPI is the fallback.
+ReLightHost talks to WASAPI directly and to ASIO through `asio-sys`. ASIO is the lowest-latency path when a driver is available; WASAPI runs in shared mode (using the engine's shortest period when the driver offers one) or exclusive mode (float, 24-bit or 16-bit PCM, whichever the device accepts).
 
-If you want ASIO on Windows, set `CPAL_ASIO_DIR` to the location of the Steinberg ASIO SDK before building.
+Input and output on different devices run on different clocks; the output side resamples by a fraction of a percent to follow the input instead of dropping or repeating samples. The footer shows latency, lost frames (xruns) and momentary / short-term loudness (LUFS).
+
+`asio-sys` needs the Steinberg ASIO SDK and libclang at build time: install LLVM (`winget install LLVM.LLVM`, with `LIBCLANG_PATH` pointing at its `bin` folder) and set `CPAL_ASIO_DIR` to the location of the Steinberg ASIO SDK before building.
 
 ```powershell
 $env:CPAL_ASIO_DIR = "C:\ASIO_SDK"
@@ -184,11 +191,13 @@ Custom directories can be added from Plugin Settings.
 A plugin crashing the whole app is the worst failure mode for a live audio host, so ReLightHost layers a few defenses:
 
 - **Panic protection** — Rust-side panics inside a plugin call are caught and turned into a bypass instead of taking the process down.
+- **Native fault guard** — an access violation (or similar hardware fault) raised inside a plugin's `process()` call is caught by an SEH guard; the plugin is bypassed for good and never called again.
 - **Per-block safety** — the plugin chain never blocks the real-time audio callback waiting on a plugin; a busy or slow plugin is skipped for that block rather than causing an underrun.
+- **Isolate (per plugin, opt-in)** — a VST3/VST2/CLAP plugin can be switched to run in its own process from its slot menu. If it crashes anywhere (audio, editor, its own threads), only that plugin stops: its card shows the crash and **Restart plugin** brings it back with its last saved settings. Costs two context switches per block, no added latency.
 - **Out-of-process scanning** — each plugin binary is probed in a child process, so a plugin that crashes while being scanned only takes that child down.
 - **Unclean-exit report** — if the app disappeared last time, the next launch names the plugin(s) that were loaded when it happened.
 
-> **Limit:** plugins are hosted in-process. A native crash inside a plugin's own code (e.g. an access violation in its DLL) still ends the app; the autosaved session is restored on the next launch.
+> **Limit:** unless isolated, plugins are hosted in-process. Only faults raised during audio processing are guarded: a native crash elsewhere in a plugin's code (its editor, its own threads, load/unload) or memory it corrupted before faulting can still end the app; the autosaved session is restored on the next launch.
 
 ---
 
@@ -199,7 +208,8 @@ The add-ons (one crate plus its React UI each, under `addons/`) are compiled int
 ### AI Noise Suppressor (DeepFilterNet 3 Pro)
 
 State-of-the-Art speech enhancement powered by [DeepFilterNet 3](https://github.com/Rikorose/DeepFilterNet) with deep complex-valued spectrogram filtering and ERB psychoacoustic denoising.
-- **Embedded low-latency model** (`DeepFilterNet3_ll_onnx` at 10ms frame hop, 48 kHz).
+- **Embedded low-latency model** (`DeepFilterNet3_ll_onnx` at 10ms frame hop, 48 kHz); other device rates (44.1 / 88.2 / 96 / 192 kHz) are resampled around it.
+- **Mono-aware**: when both channels carry the same signal (a mono microphone), a single-channel model runs instead of two.
 - **Lock-free real-time audio isolation**: In-flight audio never blocks; neural inference executes asynchronously on an MMCSS *Pro Audio* priority worker thread via lock-free SPSC ring buffers.
 - **Visuals & Controls**: High-res dual oscilloscope (raw noise floor vs clean voice), pulsating neural VAD speech energy orb, max attenuation limit (0–60 dB), Post-filter Strength, wet/dry mix, and output trim.
 
@@ -214,7 +224,8 @@ Four-stage vocal enhancement channel strip:
 - **3-Band Semi-Parametric EQ**: Interactive 20Hz–20kHz logarithmic Bode plot canvas with draggable Low (200Hz), Mid (2kHz), and High (8kHz) gain nodes.
 - **Tape Saturation (Drive)**: Harmonic warmth generation.
 - **Stereo Doubler (Width)**: Haas-effect stereo widening.
-- **Limiter (Ceiling)**: Brickwall peak protection (-12 dB to 0 dB).
+- **Limiter (Ceiling)**: Lookahead brickwall peak protection (-12 dB to 0 dB).
+- **Gate, High-pass and De-esser**: Downward expander, 20–200 Hz rumble filter and sibilance control, each off by default.
 
 ### Noise Suppressor (RNNoise)
 

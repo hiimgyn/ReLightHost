@@ -1,4 +1,4 @@
-import { Modal } from 'antd';
+import { Modal, Switch } from 'antd';
 import { Activity } from 'lucide-react';
 import type { PluginInstanceInfo } from '../../ui-common/host';
 import { useTranslation } from '../../ui-common/host';
@@ -10,7 +10,7 @@ import {
   useParams,
   useMeters,
 } from '../../ui-common';
-import { TransferCurveCanvas } from './TransferCurveCanvas';
+import { TransferCurveCanvas, autoMakeupDb } from './TransferCurveCanvas';
 
 interface Props {
   plugin: PluginInstanceInfo;
@@ -26,10 +26,12 @@ const P_RELEASE   = 3;
 const P_MAKEUP    = 4;
 const P_KNEE      = 5;
 const P_MIX       = 6;
+const P_SC_HPF    = 7; // 20 Hz (the minimum) = off
+const P_AUTO      = 8; // 0 / 1
 
 const DEFAULTS = {
   [P_THRESHOLD]: -18, [P_RATIO]: 4, [P_ATTACK]: 10, [P_RELEASE]: 100,
-  [P_MAKEUP]: 0, [P_KNEE]: 3, [P_MIX]: 1,
+  [P_MAKEUP]: 0, [P_KNEE]: 3, [P_MIX]: 1, [P_SC_HPF]: 20, [P_AUTO]: 0,
 };
 
 export default function CompressorGui({ plugin, isOpen, onClose }: Props) {
@@ -45,6 +47,10 @@ export default function CompressorGui({ plugin, isOpen, onClose }: Props) {
   const makeup = values[P_MAKEUP];
   const knee = values[P_KNEE];
   const mix = values[P_MIX];
+  const scHpf = values[P_SC_HPF];
+  const auto = values[P_AUTO] >= 0.5;
+  // What the DSP applies: manual makeup plus, if on, the auto makeup.
+  const totalMakeup = makeup + (auto ? autoMakeupDb(threshold, ratio, knee) : 0);
 
   // Real block peaks from the DSP: [in_db, gr_db, out_db]; empty until the first poll.
   const meters = useMeters(plugin.instance_id, isOpen);
@@ -111,7 +117,7 @@ export default function CompressorGui({ plugin, isOpen, onClose }: Props) {
             threshold={threshold}
             ratio={ratio}
             knee={knee}
-            makeup={makeup}
+            makeup={totalMakeup}
             liveInputDb={liveInputDb}
             liveGainReductionDb={liveGainReductionDb}
             onThresholdChange={(v) => {
@@ -227,6 +233,32 @@ export default function CompressorGui({ plugin, isOpen, onClose }: Props) {
             format={(v) => `+${v.toFixed(1)}`}
             onChange={(v) => {
               set(P_MAKEUP, v);
+            }}
+          />
+
+          <div className="flex flex-col items-center gap-1.5">
+            <Switch size="small" checked={auto} onChange={(on) => set(P_AUTO, on ? 1 : 0)} />
+            <span className={`text-[10px] font-medium ${isDark ? 'text-white/60' : 'text-slate-600'}`}>
+              {t('compressor.autoMakeup')}
+            </span>
+            <span className="text-[10px] font-mono text-emerald-400">
+              {auto ? `+${autoMakeupDb(threshold, ratio, knee).toFixed(1)} dB` : t('compressor.off')}
+            </span>
+          </div>
+
+          <AudioKnob
+            label={t('compressor.sidechainHpf')}
+            value={scHpf}
+            defaultValue={20}
+            min={20}
+            max={300}
+            step={1}
+            unit={scHpf <= 20 ? '' : 'Hz'}
+            size="sm"
+            color="#38bdf8"
+            format={(v) => (v <= 20 ? t('compressor.off') : Math.round(v).toString())}
+            onChange={(v) => {
+              set(P_SC_HPF, v);
             }}
           />
 

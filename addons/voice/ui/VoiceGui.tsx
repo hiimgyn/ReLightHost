@@ -8,6 +8,7 @@ import {
   VisualStageContainer,
   PluginHeader,
   useParams,
+  useMeters,
 } from '../../ui-common';
 import { BodePlotCanvas } from './BodePlotCanvas';
 
@@ -24,8 +25,15 @@ const P_HIGH    = 2;
 const P_DRIVE   = 3;
 const P_WIDTH   = 4;
 const P_CEILING = 5;
+const P_HPF     = 6; // 20 Hz (the minimum) = off
+const P_DEESS   = 7; // 0 = off
+const P_GATE    = 8; // −80 dB (the minimum) = off
+const P_GATE_RANGE = 9;
 
-const DEFAULTS = { [P_LOW]: 0, [P_MID]: 0, [P_HIGH]: 0, [P_DRIVE]: 0, [P_WIDTH]: 0, [P_CEILING]: 0 };
+const DEFAULTS = {
+  [P_LOW]: 0, [P_MID]: 0, [P_HIGH]: 0, [P_DRIVE]: 0, [P_WIDTH]: 0, [P_CEILING]: 0, [P_HPF]: 20, [P_DEESS]: 0,
+  [P_GATE]: -80, [P_GATE_RANGE]: 20,
+};
 
 export default function VoiceGui({ plugin, isOpen, onClose }: Props) {
   const { t } = useTranslation();
@@ -39,6 +47,12 @@ export default function VoiceGui({ plugin, isOpen, onClose }: Props) {
   const drive = values[P_DRIVE];
   const width = values[P_WIDTH];
   const ceiling = values[P_CEILING];
+  const hpf = values[P_HPF];
+  const deess = values[P_DEESS];
+  const gate = values[P_GATE];
+  const gateRange = values[P_GATE_RANGE];
+  // Block minima from the DSP: [limiter_gr_db, gate_gr_db]; empty until the first poll.
+  const gateReductionDb = useMeters(plugin.instance_id, isOpen)[1] ?? 0;
 
   const isDark = useThemeStore((s) => s.theme === 'dark');
 
@@ -99,6 +113,7 @@ export default function VoiceGui({ plugin, isOpen, onClose }: Props) {
             lowGain={low}
             midGain={mid}
             highGain={high}
+            highPass={hpf}
             onLowGainChange={(v) => {
               set(P_LOW, v);
             }}
@@ -128,6 +143,22 @@ export default function VoiceGui({ plugin, isOpen, onClose }: Props) {
             </span>
           </div>
           <div className="flex items-center justify-around">
+            <AudioKnob
+              label={t('voice.highPass')}
+              value={hpf}
+              defaultValue={20}
+              min={20}
+              max={200}
+              step={1}
+              unit={hpf <= 20 ? '' : 'Hz'}
+              size="md"
+              color="#94a3b8"
+              format={(v) => (v <= 20 ? t('voice.off') : Math.round(v).toString())}
+              onChange={(v) => {
+                set(P_HPF, v);
+              }}
+            />
+
             <AudioKnob
               label={t('voice.low') || 'Bass (200Hz)'}
               value={low}
@@ -178,6 +209,22 @@ export default function VoiceGui({ plugin, isOpen, onClose }: Props) {
                 set(P_HIGH, v);
               }}
             />
+
+            <AudioKnob
+              label={t('voice.deEss')}
+              value={deess}
+              defaultValue={0}
+              min={0}
+              max={1}
+              step={0.01}
+              unit={deess <= 0 ? '' : '%'}
+              size="md"
+              color="#ec4899"
+              format={(v) => (v <= 0 ? t('voice.off') : Math.round(v * 100).toString())}
+              onChange={(v) => {
+                set(P_DEESS, v);
+              }}
+            />
           </div>
         </div>
 
@@ -195,6 +242,11 @@ export default function VoiceGui({ plugin, isOpen, onClose }: Props) {
             >
               {t('voice.warmthHeader')}
             </span>
+            {gate > -80 && (
+              <span className={`text-[10px] font-mono ${gateReductionDb > 0.5 ? 'text-emerald-400' : isDark ? 'text-white/30' : 'text-slate-400'}`}>
+                {t('voice.gate')} −{gateReductionDb.toFixed(1)} dB
+              </span>
+            )}
             {drive > 0.05 && (
               <span className="flex items-center gap-1 text-[10px] text-amber-400 font-mono">
                 <Flame size={10} className="fill-amber-400 text-amber-400" />
@@ -203,6 +255,38 @@ export default function VoiceGui({ plugin, isOpen, onClose }: Props) {
             )}
           </div>
           <div className="flex items-center justify-around">
+            <AudioKnob
+              label={t('voice.gate')}
+              value={gate}
+              defaultValue={-80}
+              min={-80}
+              max={0}
+              step={1}
+              unit={gate <= -80 ? '' : 'dB'}
+              size="md"
+              color="#22c55e"
+              format={(v) => (v <= -80 ? t('voice.off') : Math.round(v).toString())}
+              onChange={(v) => {
+                set(P_GATE, v);
+              }}
+            />
+
+            <AudioKnob
+              label={t('voice.gateRange')}
+              value={gateRange}
+              defaultValue={20}
+              min={0}
+              max={40}
+              step={1}
+              unit="dB"
+              size="md"
+              color="#14b8a6"
+              format={(v) => Math.round(v).toString()}
+              onChange={(v) => {
+                set(P_GATE_RANGE, v);
+              }}
+            />
+
             <AudioKnob
               label={t('voice.drive') || 'Warmth'}
               value={drive}

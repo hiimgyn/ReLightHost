@@ -8,8 +8,9 @@
 /// consumer block plus `margin` (headroom for producer jitter). Excess
 /// within `margin` is left alone, so slow drift trims rarely, in one step,
 /// instead of shaving a few frames (a click) every window.
-// ponytail: drops frames (one small click per trim) instead of resampling;
-// add an adaptive resampler if drift trims turn out to be audible.
+// ponytail: drops frames (one small click per trim) instead of resampling.
+// Fine inside one addon's own FIFO; the host's device-to-device ring uses
+// its drift resampler (src-tauri `audio::drift`) instead.
 pub struct BacklogTrimmer {
     window: usize,
     margin: usize,

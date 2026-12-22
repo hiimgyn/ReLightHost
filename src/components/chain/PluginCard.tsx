@@ -17,6 +17,9 @@ import type { PluginInstanceInfo, PluginStatus } from '../../lib/types';
 import * as tauri from '../../lib/tauri';
 import PluginMetaChips from './PluginMetaChips';
 import BuiltinPluginGuiSwitch from './BuiltinPluginGuiSwitch';
+import PluginParametersModal from './PluginParametersModal';
+import PluginSlotMenu from './PluginSlotMenu';
+import { usePluginStore } from '../../stores/pluginStore';
 import { usePluginRename } from './usePluginRename';
 import { usePluginLaunch } from './usePluginLaunch';
 import { getPluginStatusPalette } from './pluginStatusPalette';
@@ -52,6 +55,7 @@ function PluginCard({
   const [messageApi, contextHolder] = message.useMessage();
   const [checkingStatus, setCheckingStatus] = useState(false);
   const [showBuiltinGui, setShowBuiltinGui] = useState(false);
+  const [showParameters, setShowParameters] = useState(false);
   const [isBypassBusy, setIsBypassBusy] = useState(false);
   const [isRemovingBusy, setIsRemovingBusy] = useState(false);
 
@@ -78,6 +82,24 @@ function PluginCard({
     interactionLocked,
     messageApi,
   });
+
+  // An isolated plugin whose process died: start it again in a new process
+  // with its last settings (a new instance takes this card's place).
+  const canRestart = !!plugin.isolated && plugin.format !== 'builtin';
+  const handleRestart = async () => {
+    if (interactionLocked) return;
+    try {
+      setCheckingStatus(true);
+      await tauri.setPluginIsolated(plugin.instance_id, true);
+      await usePluginStore.getState().fetchChain();
+      await onCrashStatusChanged?.();
+      messageApi.success(t('card.restartSuccess'));
+    } catch (err) {
+      messageApi.error(t('card.restartFailed', { error: String(err) }));
+    } finally {
+      setCheckingStatus(false);
+    }
+  };
 
   const handleResetCrash = async () => {
     if (interactionLocked) return;
@@ -302,6 +324,16 @@ function PluginCard({
                 </span>
               </Tooltip>
               <Space size={4} style={{ alignItems: 'flex-start', flexShrink: 0 }}>
+                {!isCrashed && <PluginSlotMenu plugin={plugin} disabled={isControlLocked} />}
+                {plugin.format !== 'builtin' && !isCrashed && (
+                  <Tooltip title={t('card.parameters')}>
+                    <Sliders
+                      size={12}
+                      style={{ color: token.colorTextQuaternary, cursor: 'pointer', flexShrink: 0, marginTop: 2 }}
+                      onClick={() => setShowParameters(true)}
+                    />
+                  </Tooltip>
+                )}
                 <Tooltip title={t('card.rename')}>
                   <Pencil
                     size={12}
@@ -340,7 +372,10 @@ function PluginCard({
             }}
           >
             <AlertTriangle size={14} style={{ flexShrink: 0 }} />
-            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+            <span
+              title={'data' in effectiveCrashStatus ? String(effectiveCrashStatus.data) : undefined}
+              style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+            >
               {effectiveCrashStatus.type === 'Timeout'
                 ? t('card.timeout')
                 : `${effectiveCrashStatus.type}: ${'data' in effectiveCrashStatus ? effectiveCrashStatus.data : ''}`}
@@ -350,7 +385,22 @@ function PluginCard({
 
         {/* ── Bottom status + actions ────────────────────────────── */}
         <div style={{ display: 'flex', gap: 6, width: '100%', alignItems: 'center', marginTop: 'auto' }}>
-          {isCrashed && (
+          {isCrashed && canRestart && (
+            <Tooltip title={t('card.restartPluginHint')}>
+              <Button
+                size="small"
+                icon={<RotateCcw size={14} />}
+                onClick={handleRestart}
+                loading={checkingStatus}
+                disabled={interactionLocked}
+                className="btn-pill btn-reset"
+                style={{ flex: 1, height: 28 }}
+              >
+                {t('card.restartPlugin')}
+              </Button>
+            </Tooltip>
+          )}
+          {isCrashed && !canRestart && (
             <Tooltip title={t('card.resetCrash')}>
               <Button
                 size="small"
@@ -455,6 +505,9 @@ function PluginCard({
       open={showBuiltinGui}
       onClose={() => setShowBuiltinGui(false)}
     />
+    {plugin.format !== 'builtin' && (
+      <PluginParametersModal plugin={plugin} open={showParameters} onClose={() => setShowParameters(false)} />
+    )}
   </>
   );
 }

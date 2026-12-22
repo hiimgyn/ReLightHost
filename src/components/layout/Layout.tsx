@@ -1,5 +1,5 @@
 import { ReactNode, useEffect, useRef, useState } from 'react';
-import { ConfigProvider, theme as antTheme, App as AntApp, Button, Space, Typography, Divider, Tooltip } from 'antd';
+import { ConfigProvider, theme as antTheme, App as AntApp, Button, InputNumber, Space, Typography, Divider, Tooltip } from 'antd';
 import { useShallow } from 'zustand/react/shallow';
 import { getThemeTokens, applyThemeCssVars } from '../../theme';
 import { Heart } from 'lucide-react';
@@ -8,7 +8,8 @@ import { VUMeter } from './VUMeter';
 import { useThemeStore } from '../../stores/themeStore';
 import { useAudioStore } from '../../stores/audioStore';
 import { usePluginStore } from '../../stores/pluginStore';
-import { getSystemStats, openExternalUrl } from '../../lib/tauri';
+import { getSystemStats, getTempo, openExternalUrl, setTempo } from '../../lib/tauri';
+import { MAX_BPM, MIN_BPM, tapTempo } from './tapTempo';
 import { APP_AUTHOR, APP_GITHUB_URL } from '../../lib/appInfo';
 import type { SystemStats } from '../../lib/types';
 import { useVisibleInterval } from '../../lib/useVisibleInterval';
@@ -199,8 +200,70 @@ function MiniMeter({ value, color, width = 60 }: { value: number; color: string;
   );
 }
 
+/** Host tempo: a number to type, and a button to tap it in. */
+function TempoControl() {
+  const { token } = antTheme.useToken();
+  const { t } = useTranslation();
+  const [bpm, setBpm] = useState<number | null>(120);
+  const taps = useRef<number[]>([]);
+
+  useEffect(() => {
+    void getTempo().then(setBpm).catch(() => { /* backend not ready yet */ });
+  }, []);
+
+  // The backend clamps and answers with the tempo actually in effect.
+  const commit = (value: number | null) => {
+    if (value === null || !Number.isFinite(value)) {
+      void getTempo().then(setBpm).catch(() => {});
+      return;
+    }
+    void setTempo(value).then(setBpm).catch((error) => console.error('Failed to set tempo:', error));
+  };
+
+  const handleTap = () => {
+    const next = tapTempo(taps.current, performance.now());
+    taps.current = next.taps;
+    if (next.bpm !== null) {
+      setBpm(next.bpm);
+      commit(next.bpm);
+    }
+  };
+
+  return (
+    <Tooltip title={t('footer.tempoTooltip')}>
+      <Space size={2} style={{ cursor: 'default' }}>
+        <InputNumber
+          size="small"
+          variant="borderless"
+          controls={false}
+          min={MIN_BPM}
+          max={MAX_BPM}
+          precision={1}
+          value={bpm}
+          onChange={setBpm}
+          onBlur={() => commit(bpm)}
+          onPressEnter={() => commit(bpm)}
+          aria-label={t('footer.tempoTooltip')}
+          style={{ width: 46, fontSize: 11 }}
+          styles={{ input: { fontSize: 11, padding: '0 2px', textAlign: 'right', color: token.colorTextTertiary } }}
+        />
+        <Text style={{ fontSize: 11, color: token.colorTextTertiary }}>BPM</Text>
+        <Button
+          type="text"
+          size="small"
+          onClick={handleTap}
+          aria-label={t('footer.tapTempo')}
+          style={{ fontSize: 10, height: 18, padding: '0 5px', color: token.colorTextTertiary }}
+        >
+          TAP
+        </Button>
+      </Space>
+    </Tooltip>
+  );
+}
+
 function Footer({ status, pluginCount, isDark }: {
-  status: { sample_rate: number; buffer_size: number; latency_ms: number; plugin_latency_ms?: number };
+  status: { sample_rate: number; buffer_size: number; latency_ms: number; plugin_latency_ms?: number; underrun_count?: number; overrun_count?: number; trimmed_frames?: number };
   pluginCount: number;
   isDark: boolean;
 }) {
@@ -235,6 +298,10 @@ function Footer({ status, pluginCount, isDark }: {
   const ramColor = sys.ram_percent > 85 ? 'var(--rh-error)' : sys.ram_percent > 65 ? 'var(--rh-warning)' : 'var(--rh-info)';
 
   const sep = <Divider orientation="vertical" style={{ margin: '0 6px', height: 12 }} />;
+  const underruns = status.underrun_count ?? 0;
+  const overruns = status.overrun_count ?? 0;
+  const trimmed = status.trimmed_frames ?? 0;
+  const xruns = underruns + overruns + trimmed;
 
   return (
     <footer
@@ -272,9 +339,17 @@ function Footer({ status, pluginCount, isDark }: {
           </Text>
         </Tooltip>
         {sep}
+        <Tooltip title={t('footer.xrunsTooltip', { under: underruns, over: overruns, trim: trimmed })}>
+          <Text style={{ fontSize: 11, color: xruns > 0 ? 'var(--rh-warning)' : token.colorTextTertiary, cursor: 'default' }}>
+            {t('footer.xruns', { count: xruns })}
+          </Text>
+        </Tooltip>
+        {sep}
         <Text style={{ fontSize: 11, color: token.colorTextTertiary }}>
           {t('footer.pluginsCount', { count: pluginCount, plural: pluginCount !== 1 ? 's' : '' })}
         </Text>
+        {sep}
+        <TempoControl />
       </Space>
 
       {/* Center: VU Meter */}

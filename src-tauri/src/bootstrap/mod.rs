@@ -24,6 +24,10 @@ pub fn setup(app: &mut tauri::App<tauri::Wry>) -> Result<(), Box<dyn std::error:
                 ));
             })
             .level(if cfg!(debug_assertions) { log::LevelFilter::Debug } else { log::LevelFilter::Info })
+            // libDF warns "Possible clipping detected" on every 10 ms hop of
+            // a hot input, from the inference thread: keep its errors only
+            // (its load-time info lines go too; ours cover the load).
+            .level_for("df::tract", log::LevelFilter::Error)
             .max_file_size(2 * 1024 * 1024)
             .rotation_strategy(tauri_plugin_log::RotationStrategy::KeepOne)
             .build(),

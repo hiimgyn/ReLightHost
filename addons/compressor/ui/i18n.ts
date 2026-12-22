@@ -26,6 +26,9 @@ const en = {
     parallelMixLeft: '0% (dry only)',
     parallelMixRight: '100% (wet)',
     transferTitle: 'Transfer Characteristic & Gain Reduction',
+    sidechainHpf: 'Sidechain HPF',
+    autoMakeup: 'Auto Makeup',
+    off: 'Off',
   },
 };
 
@@ -57,6 +60,9 @@ export const vi: { [S in keyof typeof en]: { [K in keyof (typeof en)[S]]: string
     parallelMixLeft: '0% (chỉ tín hiệu gốc)',
     parallelMixRight: '100% (qua xử lý)',
     transferTitle: 'Đặc tuyến truyền & mức giảm gain',
+    sidechainHpf: 'Lọc trầm sidechain (HPF)',
+    autoMakeup: 'Bù gain tự động',
+    off: 'Tắt',
   },
 };
 

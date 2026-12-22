@@ -69,7 +69,7 @@ export default function PluginSettings({ isOpen, onClose }: PluginSettingsProps)
   const rescanPlugins = async () => {
     setLoading(true);
     try {
-      await scanPlugins();
+      await scanPlugins(true);
       messageApi.success(t('scanSettings.scanCompleted'));
       onClose();
     } catch (err) {

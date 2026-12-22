@@ -7,6 +7,7 @@ use parking_lot::RwLock;
 use crate::audio::types::AudioConfig;
 
 fn default_true() -> bool { true }
+fn default_tempo() -> f64 { crate::plugins::core::transport::TEMPO_BPM }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
@@ -33,6 +34,19 @@ pub struct AppConfig {
     /// mic — see core::session::pin_never_set_input.
     #[serde(default)]
     pub input_choice_settled: bool,
+    /// Use the Windows default input/output device in place of the selected
+    /// WASAPI one, and restart on the new default when it changes. Off by
+    /// default: the selected device is used.
+    #[serde(default)]
+    pub follow_default_input: bool,
+    #[serde(default)]
+    pub follow_default_output: bool,
+    /// Host tempo handed to plugins (20–999 BPM).
+    #[serde(default = "default_tempo")]
+    pub tempo_bpm: f64,
+    /// Global hotkeys and MIDI control mappings (see `crate::control`).
+    #[serde(default)]
+    pub control: crate::control::ControlConfig,
 }
 
 /// Persisted per-session state: audio device config + mute + loopback.
@@ -57,6 +71,10 @@ impl Default for AppConfig {
             parallel_vst3_loading: false,
             wasapi_exclusive: false,
             input_choice_settled: false,
+            follow_default_input: false,
+            follow_default_output: false,
+            tempo_bpm: default_tempo(),
+            control: Default::default(),
         }
     }
 }
@@ -166,6 +184,41 @@ impl ConfigManager {
         Ok(())
     }
 
+    pub fn get_control(&self) -> crate::control::ControlConfig {
+        self.config.read().control.clone()
+    }
+
+    pub fn update_control(&self, change: impl FnOnce(&mut crate::control::ControlConfig)) -> Result<()> {
+        let mut config = self.config.write();
+        change(&mut config.control);
+        self.save_config(&config)
+    }
+
+    /// `(input, output)`.
+    pub fn get_follow_default(&self) -> (bool, bool) {
+        let config = self.config.read();
+        (config.follow_default_input, config.follow_default_output)
+    }
+
+    pub fn set_follow_default(&self, input: bool, output: bool) -> Result<()> {
+        let mut config = self.config.write();
+        config.follow_default_input = input;
+        config.follow_default_output = output;
+        self.save_config(&config)?;
+        Ok(())
+    }
+
+    pub fn get_tempo_bpm(&self) -> f64 {
+        self.config.read().tempo_bpm
+    }
+
+    pub fn set_tempo_bpm(&self, bpm: f64) -> Result<()> {
+        let mut config = self.config.write();
+        config.tempo_bpm = bpm;
+        self.save_config(&config)?;
+        Ok(())
+    }
+
     fn save_config(&self, config: &AppConfig) -> Result<()> {
         let content = serde_json::to_string_pretty(config)?;
         crate::domain::preset::write_atomic(&self.config_path, content.as_bytes())?;
@@ -269,6 +322,35 @@ mod tests {
         assert!(reloaded.wasapi_exclusive);
         let old: AppConfig = serde_json::from_str(r#"{"custom_scan_paths":[]}"#).unwrap();
         assert!(!old.wasapi_exclusive, "configs saved before this setting existed stay shared");
+    }
+
+    #[test]
+    fn control_settings_are_empty_in_old_configs_and_round_trip() {
+        let old: AppConfig = serde_json::from_str(r#"{"custom_scan_paths":[]}"#).unwrap();
+        assert!(old.control.hotkeys.is_empty() && old.control.midi_input.is_none() && old.control.midi_mappings.is_empty());
+        let (scratch, manager) = scratch_manager();
+        manager
+            .update_control(|c| {
+                c.hotkeys.insert(crate::control::Action::ToggleMute, "Ctrl+Alt+KeyM".into());
+                c.midi_input = Some("nanoKONTROL2".into());
+            })
+            .unwrap();
+        let reloaded: AppConfig = serde_json::from_str(&fs::read_to_string(&scratch.0).unwrap()).unwrap();
+        assert_eq!(reloaded.control.hotkeys[&crate::control::Action::ToggleMute], "Ctrl+Alt+KeyM");
+        assert_eq!(reloaded.control.midi_input.as_deref(), Some("nanoKONTROL2"));
+    }
+
+    #[test]
+    fn follow_default_and_tempo_default_to_the_old_behaviour_and_round_trip() {
+        let old: AppConfig = serde_json::from_str(r#"{"custom_scan_paths":[]}"#).unwrap();
+        assert!(!old.follow_default_input && !old.follow_default_output, "old configs keep the selected device");
+        assert_eq!(old.tempo_bpm, 120.0, "old configs keep the fixed tempo plugins always saw");
+        let (scratch, manager) = scratch_manager();
+        assert_eq!((manager.get_follow_default(), manager.get_tempo_bpm()), ((false, false), 120.0));
+        manager.set_follow_default(true, false).unwrap();
+        manager.set_tempo_bpm(97.5).unwrap();
+        let reloaded: AppConfig = serde_json::from_str(&fs::read_to_string(&scratch.0).unwrap()).unwrap();
+        assert_eq!((reloaded.follow_default_input, reloaded.follow_default_output, reloaded.tempo_bpm), (true, false, 97.5));
     }
 
     #[test]

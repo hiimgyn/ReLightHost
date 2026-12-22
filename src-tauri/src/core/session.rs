@@ -129,8 +129,11 @@ pub(crate) fn restore_session_impl(
                 crate::plugins::processor::vst3::set_global_process_block_ms(0);
             }
 
-            // Collect VST3 blobs + params to replay after load phase completes
-            let mut vst3_replays: Vec<(String, Option<Vec<u8>>, Vec<crate::domain::preset::PresetParameter>)> = Vec::new();
+            // Collect VST3 state blobs to replay after load phase completes.
+            // (Saved parameter values are not replayed for VST3/VST2/CLAP: the
+            // binary state is the source of truth — see
+            // PluginInstance::refresh_parameters.)
+            let mut vst3_replays: Vec<(String, Option<Vec<u8>>)> = Vec::new();
 
             // The stream may already be running (early start) at a rate an
             // ASIO driver chose over the configured one.
@@ -138,7 +141,7 @@ pub(crate) fn restore_session_impl(
             let buffer_size = config.buffer_size;
 
             let plan = preset_load_plan(&preset);
-            let infos: Vec<PluginInfo> = plan.iter().map(|(info, _)| info.clone()).collect();
+            let infos: Vec<(PluginInfo, bool)> = plan.iter().map(|(info, saved)| (info.clone(), saved.isolated)).collect();
 
             // The frontend needs the total *before* the (potentially
             // multi-second, e.g. a plugin loading its own ML model)  load
@@ -182,8 +185,9 @@ pub(crate) fn restore_session_impl(
                         log::warn!("{} '{}' was active when the last run crashed — restored bypassed", crate::core::threading::thread_prefix("restore/load"), info.name);
                     }
                     instance.set_bypassed(saved.bypassed || safe_mode);
+                    instance.set_output(saved.mix, saved.gain_db);
                     if info.format == crate::plugins::PluginFormat::VST3 {
-                        vst3_replays.push((instance_id.clone(), saved.vst3_state.clone(), saved.parameters.clone()));
+                        vst3_replays.push((instance_id.clone(), saved.vst3_state.clone()));
                         log::debug!("{} Deferred VST3 state for '{}', will replay after load", crate::core::threading::thread_prefix("restore/load"), info.name);
                     } else {
                         apply_saved_settings(&instance, saved);
@@ -195,7 +199,7 @@ pub(crate) fn restore_session_impl(
                 log::info!("{} ✅ Plugin chain restored: {} plugins", crate::core::threading::thread_prefix("restore/load"), plugins_restored);
             }
 
-            // Replay VST3 binary state + parameters on a background thread
+            // Replay VST3 binary state on a background thread
             if !vst3_replays.is_empty() {
                 state.startup.vst3_restore_ready.store(false, Ordering::Release);
                 let plugin_manager = Arc::clone(&state.plugin_manager);
@@ -214,14 +218,11 @@ pub(crate) fn restore_session_impl(
                     );
                     // Wait a short time to let plugin load/initialization stabilise.
                     std::thread::sleep(VST3_STATE_REPLAY_DELAY);
-                    for (inst_id, opt_blob, params) in vst3_replays.into_iter() {
+                    for (inst_id, opt_blob) in vst3_replays.into_iter() {
                         if let Some(inst) = plugin_manager.get_instance(&inst_id) {
                             if let Some(blob) = opt_blob {
                                 // set_state_binary handles COM init where required.
                                 inst.set_state_binary(&blob);
-                            }
-                            for p in params {
-                                inst.set_parameter(p.id, p.value);
                             }
                         }
                     }
@@ -342,7 +343,7 @@ fn preset_load_plan(preset: &crate::domain::preset::Preset) -> Vec<(crate::plugi
 }
 
 /// Binary state, then parameters (parameters win where both set a value).
-fn apply_saved_settings(instance: &crate::plugins::core::instance::PluginInstance, saved: &crate::domain::preset::PresetPlugin) {
+pub(crate) fn apply_saved_settings(instance: &crate::plugins::core::instance::PluginInstance, saved: &crate::domain::preset::PresetPlugin) {
     if let Some(ref blob) = saved.vst3_state {
         instance.set_state_binary(blob);
     }
@@ -367,7 +368,7 @@ pub(crate) fn load_preset_into_chain(
     // The caller's `preset_load` event saves once the chain is complete.
     let _restoring = crate::core::autosave::RestoreInProgress::begin();
     let plan = preset_load_plan(preset);
-    let infos = plan.iter().map(|(info, _)| info.clone()).collect();
+    let infos = plan.iter().map(|(info, saved)| (info.clone(), saved.isolated)).collect();
     plugin_manager.clear();
     let results = plugin_manager.load_plugins_parallel_results(infos, sample_rate, block_size, parallel_vst3);
     let mut loaded = 0;
@@ -375,6 +376,7 @@ pub(crate) fn load_preset_into_chain(
         match res.ok().and_then(|id| plugin_manager.get_instance(&id)) {
             Some(instance) => {
                 instance.set_bypassed(saved.bypassed);
+                instance.set_output(saved.mix, saved.gain_db);
                 apply_saved_settings(&instance, saved);
                 loaded += 1;
             }
@@ -446,6 +448,7 @@ mod tests {
         let inst = source.get_instance(&id).unwrap();
         inst.set_parameter(4, 12.0);
         inst.set_bypassed(true);
+        inst.set_output(40.0, -3.0);
         let preset = crate::core::snapshot::build_chain_preset_from_manager(&source, "p");
 
         let target = PluginInstanceManager::new();
@@ -457,6 +460,7 @@ mod tests {
         assert_eq!(chain.len(), 1);
         assert!(chain[0].bypassed);
         assert_eq!(chain[0].parameters.iter().find(|p| p.id == 4).unwrap().value, 12.0);
+        assert_eq!((chain[0].mix, chain[0].gain_db), (40.0, -3.0));
     }
 
     #[test]
@@ -476,6 +480,7 @@ mod tests {
         let chain = target.get_instances();
         let val = |id| chain[0].parameters.iter().find(|p| p.id == id).unwrap().value;
         assert_eq!((val(0), val(1)), (-24.0, 6.0));
+        assert_eq!((chain[0].mix, chain[0].gain_db), (100.0, 0.0), "saved before mix/trim existed");
 
         let again = crate::core::snapshot::build_chain_preset_from_manager(&target, "old");
         let got: Vec<(u32, f64)> = again.plugin_chain[0].parameters.iter().map(|p| (p.id, p.value)).collect();

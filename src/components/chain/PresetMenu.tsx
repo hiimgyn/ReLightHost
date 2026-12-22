@@ -8,7 +8,7 @@ import { useTranslation } from '../../i18n';
 
 /** Mirrors PresetManager::validate_name on the backend. */
 const PRESET_NAME = /^[\p{L}\p{N} ._()-]{1,64}$/u;
-const isValidName = (name: string) =>
+export const isValidName = (name: string) =>
   PRESET_NAME.test(name.trim()) && !name.includes('..') && name.trim().toLowerCase() !== 'autosave';
 
 export default function PresetMenu({ disabled }: { disabled: boolean }) {

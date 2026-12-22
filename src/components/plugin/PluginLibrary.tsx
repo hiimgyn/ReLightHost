@@ -141,7 +141,7 @@ export default function PluginLibrary({ isOpen, onClose }: PluginLibraryProps) {
               block
               size="large"
               icon={<RotateCw size={16} className={isScanning ? "animate-spin" : ""} />}
-              onClick={scanPlugins}
+              onClick={() => { void scanPlugins(true); }}
               loading={isScanning}
               disabled={isMutating}
               style={{ borderRadius: 10 }}

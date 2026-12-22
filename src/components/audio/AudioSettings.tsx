@@ -17,6 +17,7 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import { useAudioStore } from "../../stores/audioStore";
+import { getFollowDefaultDevice, setFollowDefaultDevice } from "../../lib/tauri";
 import { getHostTypeColor, isAsioHost, isAsioId } from "./audioDeviceDisplay";
 import { useAudioDeviceLists } from "./useAudioDeviceLists";
 import AsioDeviceFields from "./AsioDeviceFields";
@@ -112,6 +113,9 @@ export default function AudioSettings({ isOpen, onClose }: AudioSettingsProps) {
       sampleRate: String(sampleRate),
       bufferSize: String(bufferSize),
     });
+    void getFollowDefaultDevice()
+      .then(([followDefaultInput, followDefaultOutput]) => form.setFieldsValue({ followDefaultInput, followDefaultOutput }))
+      .catch(() => { /* backend not ready: the boxes stay unchecked */ });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen]);
 
@@ -177,6 +181,7 @@ export default function AudioSettings({ isOpen, onClose }: AudioSettingsProps) {
         // WASAPI devices are stereo — no channel picker shown, always channel 1-2.
         await setInputChannelOffset(0);
         await setOutputChannelOffset(0);
+        await setFollowDefaultDevice(!!values.followDefaultInput, !!values.followDefaultOutput);
       }
 
       await setSampleRate(parseInt(values.sampleRate));

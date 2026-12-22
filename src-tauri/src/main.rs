@@ -19,5 +19,11 @@ fn main() {
     return;
   }
 
+  // Sandboxed-plugin child (see plugins::sandbox): host one plugin until
+  // told to quit; never reaches the app setup either.
+  if app_lib::run_sandbox_child_if_requested() {
+    return;
+  }
+
   app_lib::run();
 }

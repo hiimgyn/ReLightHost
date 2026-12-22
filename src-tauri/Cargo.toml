@@ -25,6 +25,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2.5.6", features = [] }
+cc = "1"   # compiles the SEH guard shim (src/plugins/core/seh_guard.c)
 
 [dependencies]
 serde_json = "1.0"
@@ -40,6 +41,8 @@ tauri-plugin-log = "2"
 tauri-plugin-dialog = "2"
 tauri-plugin-updater = "2"
 tauri-plugin-single-instance = "2"
+tauri-plugin-global-shortcut = "2"   # system-wide hotkeys (src/control)
+midir = "0.11"                        # MIDI control input (src/control/midi.rs)
 auto-launch = "0.6.0"
 webbrowser = "1.0"
 
@@ -79,6 +82,12 @@ windows-sys = { version = "0.61", features = [
     "Win32_Graphics_Gdi",             # RedrawWindow, InvalidateRect
     "Win32_UI_HiDpi",                 # GetDpiForWindow (DPI scale factor)
     "Win32_Media",                    # timeBeginPeriod, timeEndPeriod
+    # plugins::sandbox (out-of-process plugin hosting)
+    "Win32_Security",                 # SECURITY_ATTRIBUTES in the Create* signatures
+    "Win32_System_Memory",            # CreateFileMappingW, MapViewOfFile
+    "Win32_System_Pipes",             # CreateNamedPipeW
+    "Win32_Storage_FileSystem",       # PIPE_ACCESS_*, FILE_FLAG_FIRST_PIPE_INSTANCE
+    "Win32_System_Diagnostics_Debug", # SetErrorMode
 ] }
 windows = { version = "0.62", features = [
     "Win32_Media_Audio",

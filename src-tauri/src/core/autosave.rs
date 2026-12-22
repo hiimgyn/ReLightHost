@@ -85,7 +85,19 @@ impl Drop for RestoreFinishGuard {
     }
 }
 
+/// Set in a sandbox child process (plugins::sandbox), which has no
+/// autosave worker: requests go to this instead — the child passes them on
+/// to the host, whose worker does the saving.
+static FORWARD: OnceLock<fn()> = OnceLock::new();
+
+pub fn forward_requests_to(forward: fn()) {
+    let _ = FORWARD.set(forward);
+}
+
 pub fn request_plugin_chain_autosave() {
+    if let Some(forward) = FORWARD.get() {
+        return forward();
+    }
     if let Some(tx) = AUTOSAVE_TX.get() {
         let _ = tx.send(AutosaveRequest::ChainChanged);
     }

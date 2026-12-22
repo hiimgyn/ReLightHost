@@ -4,6 +4,7 @@ pub use core::scanner;
 pub use core::types;
 pub mod gui;
 pub mod processor;
+pub mod sandbox;
 pub use core::crash_protection;
 pub mod addons;
 

@@ -13,8 +13,13 @@
 /// Closed gain is `1 − gate_attenuation`; it opens with a 3 ms and closes
 /// with a 150 ms time constant. VAD is the louder channel's (max of L, R).
 /// Mix and output gain glide with a 10 ms time constant.
+///
+/// RNNoise is a 48 kHz model: at any other host rate the whole processor
+/// runs inside `Resampled` (see `create`), dry path included.
 use std::collections::VecDeque;
 use nnnoiseless::DenoiseState;
+use relight_addon_api::dsp::{glide, one_pole};
+use relight_addon_api::resample::Resampled;
 use relight_addon_api::{AddonDescriptor, AddonProcessor, ParamSpec, Scale};
 
 const fn p(id: u32, name: &'static str, min: f32, max: f32, default: f32, unit: &'static str, scale: Scale) -> ParamSpec {
@@ -32,15 +37,8 @@ const GATE_HOLD_FRAMES: u32 = 20; // 200 ms of 10 ms frames
 const GATE_HYSTERESIS: f32 = 0.1;
 const PARAM_SMOOTH_MS: f32 = 10.0;
 
-/// One-pole step per sample for a time constant of `ms` at 48 kHz.
-fn one_pole(ms: f32) -> f32 { 1.0 - (-1000.0 / (ms * 48_000.0)).exp() }
-
-/// Moves `cur` toward `target` by `k`, snapping once within 1e-6 or once
-/// f32 stops making progress (it stalls short of `target`).
-fn glide(cur: &mut f32, target: f32, k: f32) {
-    let v = *cur + (target - *cur) * k;
-    *cur = if (target - v).abs() < 1e-6 || v == *cur { target } else { v };
-}
+/// The rate RNNoise runs at (480 / 48000 = 10 ms frames).
+const MODEL_RATE: f32 = 48_000.0;
 
 /// One gate decision per frame from that frame's `vad`: returns (open, new hold).
 /// A frame at/above `thr` opens and arms the hold; the gate then stays open
@@ -76,11 +74,25 @@ pub static ADDON: AddonDescriptor = AddonDescriptor {
     version: 1,
     params: ADDON_PARAMS,
     meters: ADDON_METERS,
-    sample_rates: &[48000],
-    create: |sr| NoiseSuppressor::new(sr).map(|p| Box::new(p) as Box<dyn AddonProcessor>),
+    sample_rates: &[],
+    create,
     migrate: None,
 };
 const _: () = assert!(relight_addon_api::check_params(ADDON_PARAMS, ADDON_METERS));
+
+/// The processor for a host at `sample_rate`: bare at 48 kHz (no resampler
+/// in the path), resampled around the 48 kHz core at any other rate the
+/// resampler supports, `None` otherwise.
+fn create(sample_rate: f32) -> Option<Box<dyn AddonProcessor>> {
+    if let Some(ns) = NoiseSuppressor::new(sample_rate) {
+        return Some(Box::new(ns));
+    }
+    let wrapped = Resampled::new(sample_rate, MODEL_RATE as u32, || NoiseSuppressor::new(MODEL_RATE));
+    if wrapped.is_none() {
+        log::warn!("NoiseSuppressor cannot run at {sample_rate} Hz — plugin will run in pass-through mode");
+    }
+    wrapped.map(|p| Box::new(p) as Box<dyn AddonProcessor>)
+}
 
 pub struct NoiseSuppressor {
     state_l: Box<DenoiseState<'static>>,
@@ -112,7 +124,22 @@ pub struct NoiseSuppressor {
     hold:         u32, // frames below the close point the gate stays open for
     mix_s:        f32, // smoothed mix
     gain_s:       f32, // smoothed output gain
+    /// Consecutive frames so far with identical L and R. Past `MONO_AFTER`
+    /// only `state_l` runs.
+    same_n:       usize,
+    /// The last `MONO_REPLAY` frames `state_r` skipped (a ring indexed by
+    /// `same_n`), to re-prime it when stereo comes back.
+    mono_hist:    [[f32; FRAME_SIZE]; MONO_REPLAY],
 }
+
+/// Identical frames (1 s) before R stops running its own inference: a mono
+/// source, not a silent gap in a stereo one. An output frame carries the
+/// previous input frame's audio and each state its own history, so R may
+/// only become a copy of L once both have long had the same input.
+const MONO_AFTER: usize = 100;
+/// Mono frames replayed into `state_r` on the way back to stereo: 40 ms
+/// covers RNNoise's pitch buffer (1728 samples).
+const MONO_REPLAY: usize = 4;
 
 // Every queue is sized for its primed frames (at most 2) plus an 8192-sample
 // host block, so the audio thread never grows one.
@@ -125,14 +152,11 @@ fn primed_queue(frames: usize, value: f32) -> VecDeque<f32> {
 }
 
 impl NoiseSuppressor {
-    /// Returns `None` if `sample_rate` is not 48000 Hz — RNNoise's FRAME_SIZE
-    /// of 480 samples is only valid at 48 kHz (480 / 48000 = 10 ms frame).
+    /// The 48 kHz core. Returns `None` if `sample_rate` is not 48000 Hz —
+    /// RNNoise's FRAME_SIZE of 480 samples is only valid at 48 kHz
+    /// (480 / 48000 = 10 ms frame); `create` resamples around it.
     pub fn new(sample_rate: f32) -> Option<Self> {
-        if (sample_rate - 48000.0).abs() > 1.0 {
-            log::warn!(
-                "NoiseSuppressor requires 48 kHz; got {sample_rate} Hz — \
-                 plugin will run in pass-through mode to avoid pitch/speed artifacts"
-            );
+        if (sample_rate - MODEL_RATE).abs() > 1.0 {
             return None;
         }
         Some(Self {
@@ -161,6 +185,8 @@ impl NoiseSuppressor {
             hold:               0,
             mix_s:              1.0,
             gain_s:             1.0,
+            same_n:             0,
+            mono_hist:          [[0.0; FRAME_SIZE]; MONO_REPLAY],
         })
     }
 }
@@ -186,7 +212,7 @@ impl AddonProcessor for NoiseSuppressor {
         let mut fi_r = [0.0f32; FRAME_SIZE];
         let mut fo_l = [0.0f32; FRAME_SIZE];
         let mut fo_r = [0.0f32; FRAME_SIZE];
-        let (k_open, k_close) = (one_pole(GATE_OPEN_MS), one_pole(GATE_CLOSE_MS));
+        let (k_open, k_close) = (one_pole(GATE_OPEN_MS, MODEL_RATE), one_pole(GATE_CLOSE_MS, MODEL_RATE));
         let closed = 1.0 - self.gate_attenuation;
 
         while self.in_l.len() >= FRAME_SIZE {
@@ -194,7 +220,32 @@ impl AddonProcessor for NoiseSuppressor {
             for s in fi_r.iter_mut() { *s = self.in_r.pop_front().unwrap_or(0.0); }
 
             let vad_l = self.state_l.process_frame(&mut fo_l, &fi_l);
-            let vad_r = self.state_r.process_frame(&mut fo_r, &fi_r);
+            // The host feeds a mono mic to both channels: identical frames
+            // need one inference, not two.
+            let same = fi_l == fi_r;
+            let vad_r = if same && self.same_n >= MONO_AFTER {
+                fo_r = fo_l;
+                self.mono_hist[self.same_n % MONO_REPLAY] = fi_l;
+                self.same_n += 1;
+                vad_l
+            } else {
+                if same {
+                    self.same_n += 1;
+                } else {
+                    // Back to stereo: `state_r` missed the mono frames, and
+                    // copying `state_l` over it would allocate. Replaying
+                    // the last few gives it the right input overlap,
+                    // synthesis tail and pitch history, so the output is
+                    // continuous; its GRU memory catches up over the next
+                    // frames. Once per switch.
+                    let skipped = self.same_n.saturating_sub(MONO_AFTER).min(MONO_REPLAY);
+                    for k in self.same_n - skipped..self.same_n {
+                        self.state_r.process_frame(&mut fo_r, &self.mono_hist[k % MONO_REPLAY]);
+                    }
+                    self.same_n = 0;
+                }
+                self.state_r.process_frame(&mut fo_r, &fi_r)
+            };
             self.last_vad = vad_l.max(vad_r);
 
             for &s in &fo_l { self.out_l.push_back(s / SCALE); }
@@ -215,7 +266,7 @@ impl AddonProcessor for NoiseSuppressor {
 
         // Wet/dry blend × gate × output gain. The primed queues (see `new`)
         // always hold at least `n` samples here.
-        let k = one_pole(PARAM_SMOOTH_MS);
+        let k = one_pole(PARAM_SMOOTH_MS, MODEL_RATE);
         let mut gate = 1.0f32;
         for (l, r) in left.iter_mut().zip(right.iter_mut()) {
             glide(&mut self.mix_s, self.mix, k);
@@ -264,6 +315,7 @@ impl AddonProcessor for NoiseSuppressor {
         self.pending_vad = 0.0;
         self.mix_s = self.mix;
         self.gain_s = self.output_gain;
+        self.same_n = 0;
     }
 
     /// Output lags input by two RNNoise frames (see `new`).
@@ -402,6 +454,66 @@ mod tests {
             let corr = |lag: usize| -> f32 { (lag..n).map(|t| out[t] * input[t - lag]).sum() };
             let best = (0..3 * FRAME_SIZE).max_by(|&a, &b| corr(a).total_cmp(&corr(b))).unwrap();
             assert!(best.abs_diff(960) <= 4, "block {block}: wet lag {best}");
+        }
+    }
+
+    /// At 44.1 kHz the processor runs resampled: the dry path (mix 0) is the
+    /// input delayed by exactly `latency_samples()`, and the wet path (mix 1)
+    /// lags by the same amount, so a partial mix does not comb-filter.
+    #[test]
+    fn dry_and_wet_share_the_reported_latency_at_44k1() {
+        let n = 44_100;
+        let input = gliding_voice(n, 0);
+        let run = |mix: f32| {
+            let mut ns = create(44_100.0).unwrap();
+            ns.set_parameter(0, mix);
+            ns.reset(); // snap the mix glide
+            let (mut l, mut r) = (input.clone(), input.clone());
+            for (cl, cr) in l.chunks_mut(512).zip(r.chunks_mut(512)) {
+                ns.process(cl, cr, &mut [0.0; 2]);
+            }
+            (l, ns.latency_samples() as usize)
+        };
+        let (dry, lat) = run(0.0);
+        // Two RNNoise frames (960 at 48 kHz = 882 here) plus the resampler's.
+        assert!((882 + 64..882 + 80).contains(&lat), "latency {lat}");
+        // 0.01: the resampler drops the input's noise floor (−50 dBFS, 0.003
+        // peak) above 18.5 kHz; one sample of misalignment is 0.02 and up.
+        let err = (lat + 300..n).map(|t| (dry[t] - input[t - lat]).abs()).fold(0.0f32, f32::max);
+        assert!(err < 0.01, "dry path error {err} at latency {lat}");
+        let (wet, _) = run(1.0);
+        let corr = |lag: usize| -> f32 { (lag..n).map(|t| wet[t] * input[t - lag]).sum() };
+        let best = (lat - 200..lat + 200).max_by(|&a, &b| corr(a).total_cmp(&corr(b))).unwrap();
+        assert!(best.abs_diff(lat) <= 4, "wet lag {best} vs latency {lat}");
+    }
+
+    /// Channels identical for a second run RNNoise once (R is a copy of L). When R gets
+    /// its own signal again, its state is re-primed with the last mono frames:
+    /// compared with a run where R always ran (its mono half differs from L
+    /// by one bit), every 10 ms frame of R from the switch on is within
+    /// −18 dB (measured: −34 dB worst) and the rest within −25 dB (measured:
+    /// −50 dB) — no burst of stale audio, no gap.
+    #[test]
+    fn mono_input_runs_one_inference_and_stereo_resumes_without_a_glitch() {
+        let (n, split) = (FRAME_SIZE * 300, FRAME_SIZE * 200);
+        let l = gliding_voice(n, 0);
+        let r: Vec<f32> = (0..n).map(|i| if i < split { l[i] } else { 0.5 * l[n - 1 - i] }).collect();
+        let r_ref: Vec<f32> = (0..n).map(|i| if i < split { f32::from_bits(l[i].to_bits() ^ 1) } else { r[i] }).collect();
+        let mut ns = NoiseSuppressor::new(48_000.0).unwrap();
+        let (out_l, mut out_r, _) = render(&mut ns, &l[..split], &r[..split], 256);
+        assert!(ns.same_n > MONO_AFTER + 90, "one inference per frame after the first second");
+        assert!(out_l == out_r, "mono frames: R must be L's output");
+        out_r.extend(render(&mut ns, &l[split..], &r[split..], 256).1);
+        assert_eq!(ns.same_n, 0);
+        let mut reference = NoiseSuppressor::new(48_000.0).unwrap();
+        let (_, want_r, _) = render(&mut reference, &l, &r_ref, 256);
+        // Output lags input by two frames; frame 1 is `state_r`'s first.
+        let frames = (1..=6).map(|k| (split + 480 * k, split + 480 * (k + 1), 0.126));
+        for (from, to, limit) in frames.chain([(split + 480 * 7, n, 0.056)]) {
+            let diff: Vec<f32> = (from..to).map(|t| out_r[t] - want_r[t]).collect();
+            let rel = rms(&diff) / rms(&want_r[from..to]);
+            println!("R vs always-stereo over {from}..{to}: {:.1} dB", 20.0 * rel.log10());
+            assert!(rel < limit, "{from}..{to}: R differs by {rel}");
         }
     }
 

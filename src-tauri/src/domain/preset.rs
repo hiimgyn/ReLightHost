@@ -35,6 +35,16 @@ pub struct PresetPlugin {
     /// still accepted on load).
     #[serde(default, skip_serializing_if = "Option::is_none", with = "state_blob")]
     pub vst3_state: Option<Vec<u8>>,
+    /// Wet share of the slot's output in percent (files from before it existed: 100).
+    #[serde(default = "crate::plugins::types::full_mix")]
+    pub mix: f32,
+    /// Output trim in dB.
+    #[serde(default)]
+    pub gain_db: f32,
+    /// Hosted in its own process (plugins::sandbox), so its crashes cannot
+    /// take the app down. Files from before the option existed: false.
+    #[serde(default)]
+    pub isolated: bool,
 }
 
 /// Plugin state blobs as base64 strings: a JSON number array costs up to
@@ -99,6 +109,9 @@ impl Preset {
                     })
                     .collect(),
                 vst3_state: None, // Will be populated by save_preset command
+                mix: instance.mix,
+                gain_db: instance.gain_db,
+                isolated: instance.isolated,
             })
             .collect();
 
@@ -208,7 +221,11 @@ impl PresetManager {
 
     /// Names of saved user presets (the autosave excluded), sorted.
     pub fn list_user_presets(&self) -> Vec<String> {
-        let mut names: Vec<String> = fs::read_dir(&self.presets_dir)
+        Self::list_names(&self.presets_dir)
+    }
+
+    fn list_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
             .into_iter()
             .flatten()
             .filter_map(|e| e.ok())
@@ -268,6 +285,85 @@ impl Default for PresetManager {
         }
     }
 }
+/// Presets of one plugin (its state, not a chain): a `Preset` whose chain is
+/// that one plugin, in `presets/plugins/<plugin key>/`.
+impl PresetManager {
+    /// Directory name for a plugin, identified as chain presets identify it
+    /// (format, path, index in the file): the file's name for the reader and
+    /// a hash of the identity (FNV-1a — fixed, unlike std's hasher) to keep
+    /// plugins apart.
+    fn plugin_key(plugin: &PluginInstanceInfo) -> String {
+        let identity = format!("{:?}|{}|{}", plugin.format, plugin.path.to_lowercase(), plugin.sub_index);
+        let hash = identity.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3));
+        let stem: String = Path::new(&plugin.path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .chars()
+            .filter(|c| c.is_alphanumeric() || "-_".contains(*c))
+            .take(32)
+            .collect();
+        format!("{stem}-{hash:016x}")
+    }
+
+    fn plugin_preset_path(&self, plugin: &PluginInstanceInfo, name: &str) -> Result<PathBuf> {
+        Self::validate_name(name)?;
+        let dir = self.presets_dir.join("plugins").join(Self::plugin_key(plugin));
+        Ok(dir.join(format!("{}.json", name.trim().replace(' ', "_"))))
+    }
+
+    pub fn list_plugin_presets(&self, plugin: &PluginInstanceInfo) -> Vec<String> {
+        Self::list_names(&self.presets_dir.join("plugins").join(Self::plugin_key(plugin)))
+    }
+
+    /// Saves `preset` (a one-plugin chain) as a preset of that plugin,
+    /// overwriting one of the same name.
+    pub fn save_plugin_preset(&self, plugin: &PluginInstanceInfo, name: &str, preset: &Preset) -> Result<()> {
+        let path = self.plugin_preset_path(plugin, name)?;
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        write_atomic(&path, &preset.to_json()?)
+    }
+
+    /// The saved settings of `plugin`'s preset `name`. Refuses a file that
+    /// was saved for another plugin (copied into the folder by hand).
+    pub fn load_plugin_preset(&self, plugin: &PluginInstanceInfo, name: &str) -> Result<PresetPlugin> {
+        let path = self.plugin_preset_path(plugin, name)?;
+        if !path.exists() {
+            return Err(anyhow::anyhow!("Preset not found: {}", name));
+        }
+        let saved = Preset::load_from_file(&path)?
+            .plugin_chain
+            .into_iter()
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("Preset '{name}' is empty"))?;
+        let same_plugin = saved.plugin_format == Some(plugin.format)
+            && saved.plugin_path.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(&plugin.path))
+            && saved.plugin_index == plugin.sub_index;
+        if !same_plugin {
+            return Err(anyhow::anyhow!("Preset '{name}' was saved for another plugin ({})", saved.plugin_name));
+        }
+        Ok(saved)
+    }
+
+    /// Renames a preset of `plugin`; refuses to replace an existing one.
+    pub fn rename_plugin_preset(&self, plugin: &PluginInstanceInfo, from: &str, to: &str) -> Result<()> {
+        let (from_path, to_path) = (self.plugin_preset_path(plugin, from)?, self.plugin_preset_path(plugin, to)?);
+        // NTFS compares names without case: "a" -> "A" is the same file, and allowed.
+        if to_path.exists() && !from_path.as_os_str().eq_ignore_ascii_case(to_path.as_os_str()) {
+            return Err(anyhow::anyhow!("A preset named '{}' already exists", to.trim()));
+        }
+        fs::rename(from_path, to_path)?;
+        Ok(())
+    }
+
+    pub fn delete_plugin_preset(&self, plugin: &PluginInstanceInfo, name: &str) -> Result<()> {
+        fs::remove_file(self.plugin_preset_path(plugin, name)?)?;
+        Ok(())
+    }
+}
+
 impl PresetManager {
     /// Restore the last auto-saved session
     pub fn restore_auto_save(&self) -> Result<Preset> {
@@ -294,6 +390,9 @@ mod tests {
             bypassed: false,
             parameters: vec![],
             vst3_state: state,
+            mix: 100.0,
+            gain_db: 0.0,
+            isolated: false,
         }
     }
 
@@ -335,6 +434,99 @@ mod tests {
         assert_eq!(backups.len(), 1);
         assert_eq!(std::fs::read(backups[0].path()).unwrap(), b"{\"plugin_chain\": [tr");
         assert!(pm.list_user_presets().is_empty(), "backup listed as a preset");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_plugin_saved_before_mix_and_trim_existed_loads_at_full_mix_and_unity() {
+        let p: PresetPlugin = serde_json::from_str(
+            r#"{"plugin_id":"vst3::x","plugin_name":"X","plugin_vendor":null,"plugin_version":null,"plugin_path":null,
+                "plugin_format":null,"plugin_category":null,"plugin_index":0,"bypassed":false,"parameters":[]}"#,
+        ).unwrap();
+        assert_eq!((p.mix, p.gain_db), (100.0, 0.0));
+        let mut saved = plugin_with_state(None);
+        (saved.mix, saved.gain_db) = (35.0, -4.5);
+        let back: PresetPlugin = serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
+        assert_eq!((back.mix, back.gain_db), (35.0, -4.5));
+    }
+
+    #[test]
+    fn a_plugin_saved_before_isolation_existed_loads_in_process_and_the_flag_round_trips() {
+        let old: PresetPlugin = serde_json::from_str(
+            r#"{"plugin_id":"vst3::X","plugin_name":"X","plugin_vendor":null,"plugin_version":null,"plugin_path":"C:/X.vst3","plugin_format":"vst3","plugin_category":null,"bypassed":false,"parameters":[]}"#,
+        )
+        .unwrap();
+        assert!(!old.isolated);
+        // A whole autosave document written by an older version.
+        let doc: Preset = serde_json::from_str(
+            r#"{"name":"autosave","description":"","created_at":"2025-01-01T00:00:00+00:00","plugin_chain":[{"plugin_id":"vst3::X","plugin_name":"X","plugin_vendor":null,"plugin_version":null,"plugin_path":"C:/X.vst3","plugin_format":"vst3","plugin_category":null,"plugin_index":0,"bypassed":true,"parameters":[],"mix":50.0,"gain_db":1.0}]}"#,
+        )
+        .unwrap();
+        assert!(!doc.plugin_chain[0].isolated);
+
+        let mut info = instance_info("C:/X.vst3", 0);
+        info.isolated = true;
+        let saved = Preset::new("p".into(), vec![info]);
+        assert!(saved.plugin_chain[0].isolated, "taken from the live chain");
+        let back: Preset = serde_json::from_slice(&saved.to_json().unwrap()).unwrap();
+        assert!(back.plugin_chain[0].isolated);
+    }
+
+    fn instance_info(path: &str, sub_index: u32) -> PluginInstanceInfo {
+        PluginInstanceInfo {
+            instance_id: "instance_1".into(),
+            plugin_id: "vst3::x".into(),
+            name: "X".into(),
+            vendor: String::new(),
+            version: "1.0".into(),
+            path: path.into(),
+            format: PluginFormat::VST3,
+            category: String::new(),
+            bypassed: false,
+            parameters: vec![],
+            gui_open: false,
+            sub_index,
+            mix: 100.0,
+            gain_db: 0.0,
+            ab_b: false,
+            isolated: false,
+        }
+    }
+
+    #[test]
+    fn plugin_presets_are_kept_per_plugin_and_listed_renamed_deleted() {
+        let dir = std::env::temp_dir().join(format!("rh-plugin-presets-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pm = PresetManager::with_dir(dir.clone());
+        let (x, other, second_class) = (instance_info("C:/VST3/X.vst3", 0), instance_info("C:/VST3/Other.vst3", 0), instance_info("C:/VST3/X.vst3", 1));
+        let save = |plugin: &PluginInstanceInfo, name: &str, state: &[u8]| {
+            let mut preset = Preset::new(name.into(), vec![plugin.clone()]);
+            preset.plugin_chain[0].vst3_state = Some(state.to_vec());
+            pm.save_plugin_preset(plugin, name, &preset)
+        };
+        save(&x, "Warm Hall", b"warm").unwrap();
+        save(&x, "Dry", b"dry").unwrap();
+        save(&other, "Theirs", b"t").unwrap();
+        assert!(save(&x, "../evil", b"").is_err(), "names are validated like chain presets");
+
+        assert_eq!(pm.list_plugin_presets(&x), ["Dry", "Warm Hall"]);
+        assert_eq!(pm.list_plugin_presets(&instance_info("c:/vst3/x.VST3", 0)), ["Dry", "Warm Hall"], "same file, other spelling");
+        assert_eq!(pm.list_plugin_presets(&other), ["Theirs"]);
+        assert!(pm.list_plugin_presets(&second_class).is_empty(), "another plugin in the same file");
+        assert!(pm.list_user_presets().is_empty(), "not chain presets");
+        assert_eq!(pm.load_plugin_preset(&x, "Warm Hall").unwrap().vst3_state.as_deref(), Some(&b"warm"[..]));
+
+        assert!(pm.rename_plugin_preset(&x, "Warm Hall", "Dry").is_err(), "would replace another preset");
+        pm.rename_plugin_preset(&x, "Warm Hall", "Big Hall").unwrap();
+        pm.delete_plugin_preset(&x, "Dry").unwrap();
+        assert_eq!(pm.list_plugin_presets(&x), ["Big Hall"]);
+        assert!(pm.load_plugin_preset(&x, "Dry").is_err());
+
+        // A file of another plugin dropped into this plugin's folder is refused.
+        let foreign = pm.plugin_preset_path(&other, "Theirs").unwrap();
+        std::fs::copy(foreign, pm.plugin_preset_path(&x, "Theirs").unwrap()).unwrap();
+        assert!(pm.load_plugin_preset(&x, "Theirs").is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

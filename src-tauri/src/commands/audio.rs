@@ -28,17 +28,28 @@ pub(crate) fn sync_chain_to_audio_rate(state: &AppState) {
 pub(crate) fn ensure_housekeeping(state: &AppState) {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
+        // Settings the engine reads from atomics, loaded before anything runs.
+        let (follow_input, follow_output) = state.config_manager.get_follow_default();
+        state.audio_manager.set_follow_default(follow_input, follow_output);
+        crate::plugins::core::transport::set_tempo_bpm(state.config_manager.get_tempo_bpm());
+
         let state = state.clone();
-        let spawned = std::thread::Builder::new().name("audio-housekeeping".into()).spawn(move || loop {
-            std::thread::sleep(std::time::Duration::from_secs(1));
-            let state = state.clone();
-            // Blocking: never queues a second tick behind a busy host thread.
-            crate::core::host_thread::run_blocking(move || {
-                if state.audio_manager.housekeeping() {
-                    // The restart may have landed on a different ASIO rate.
-                    sync_chain_to_audio_rate(&state);
-                }
-            });
+        let spawned = std::thread::Builder::new().name("audio-housekeeping".into()).spawn(move || {
+            // Windows unparks this thread when an endpoint is plugged,
+            // unplugged or the default changes, so that tick runs at once.
+            // If the registration fails the 1 s tick is all there is, as before.
+            let _watch = crate::audio::backend::wasapi::watch_devices(state.audio_manager.device_events(), std::thread::current());
+            loop {
+                std::thread::park_timeout(std::time::Duration::from_secs(1));
+                let state = state.clone();
+                // Blocking: never queues a second tick behind a busy host thread.
+                crate::core::host_thread::run_blocking(move || {
+                    if state.audio_manager.housekeeping() {
+                        // The restart may have landed on a different ASIO rate.
+                        sync_chain_to_audio_rate(&state);
+                    }
+                });
+            }
         });
         if let Err(e) = spawned {
             log::error!("Failed to start the audio housekeeping thread: {e}");
@@ -264,6 +275,20 @@ pub fn set_loopback(
     crate::bootstrap::tray::sync_loopback_tray_state(&tray_state, enabled);
     crate::save_audio_session_to_disk(&state);
     Ok(())
+}
+
+/// Host tempo handed to plugins, in BPM.
+#[tauri::command]
+pub fn get_tempo() -> f64 {
+    crate::plugins::core::transport::tempo_bpm()
+}
+
+/// Sets the host tempo (clamped to 20–999 BPM) and returns what is in effect.
+#[tauri::command]
+pub fn set_tempo(state: tauri::State<AppState>, bpm: f64) -> Result<f64, String> {
+    let bpm = crate::plugins::core::transport::set_tempo_bpm(bpm);
+    state.config_manager.set_tempo_bpm(bpm).map_err(|e| format!("Failed to save tempo: {}", e))?;
+    Ok(bpm)
 }
 
 #[tauri::command]

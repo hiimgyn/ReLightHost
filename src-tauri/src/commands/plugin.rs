@@ -35,12 +35,16 @@ fn wait_for_vst3_restore_ready(state: &AppState) {
 
 /// `async`: a scan walks the disk and briefly loads plugin DLLs (already on
 /// Rayon worker threads), so it must not hold the main thread.
+///
+/// `force` (a user-requested rescan): also retry plugins whose metadata
+/// probe crashed or hung last time; otherwise those stay cached as failed
+/// until their file changes.
 #[tauri::command(async)]
-pub fn scan_plugins(state: tauri::State<'_, AppState>) -> Result<Vec<PluginInfo>, String> {
+pub fn scan_plugins(state: tauri::State<'_, AppState>, force: Option<bool>) -> Result<Vec<PluginInfo>, String> {
     let custom_paths = state.config_manager.get_custom_paths();
     state
         .plugin_scanner
-        .scan(&custom_paths)
+        .scan(&custom_paths, force.unwrap_or(false))
         .map_err(|e| format!("Failed to scan plugins: {}", e))
 }
 
@@ -83,8 +87,15 @@ pub fn get_plugin_chain(state: tauri::State<AppState>) -> Result<Vec<PluginInsta
     Ok(state.plugin_manager.get_instances())
 }
 
+/// On the plugin host thread: un-bypassing tells a VST3/VST2 plugin to
+/// flush its stale buffers, a UI-thread call.
 #[tauri::command]
-pub fn set_plugin_bypass(state: tauri::State<AppState>, instance_id: String, bypass: bool) -> Result<(), String> {
+pub async fn set_plugin_bypass(state: tauri::State<'_, AppState>, instance_id: String, bypass: bool) -> Result<(), String> {
+    let state = state.inner().clone();
+    crate::core::host_thread::run(move || set_plugin_bypass_on_host(&state, instance_id, bypass)).await
+}
+
+fn set_plugin_bypass_on_host(state: &AppState, instance_id: String, bypass: bool) -> Result<(), String> {
     if let Some(inst) = state.plugin_manager.get_instance(&instance_id) {
         inst.set_bypassed(bypass);
         crate::app_events::emit_plugin_chain_changed("bypass", Some(&instance_id));
@@ -122,6 +133,161 @@ fn set_plugin_parameter_on_host(
     }
 }
 
+/// `set_plugin_parameter` for the generic parameter panel: also returns the
+/// plugin's own text for the new value, so a slider move is one round trip.
+#[tauri::command]
+pub async fn set_plugin_parameter_text(
+    state: tauri::State<'_, AppState>,
+    instance_id: String,
+    param_id: u32,
+    value: f64,
+) -> Result<String, String> {
+    let state = state.inner().clone();
+    crate::core::host_thread::run(move || {
+        let inst = instance(&state, &instance_id)?;
+        let text = inst.set_parameter_with_text(param_id, value);
+        crate::app_events::emit_plugin_chain_changed("parameter_update", Some(&instance_id));
+        Ok(text)
+    })
+    .await
+}
+
+fn instance(state: &AppState, instance_id: &str) -> Result<std::sync::Arc<crate::plugins::core::instance::PluginInstance>, String> {
+    state
+        .plugin_manager
+        .get_instance(instance_id)
+        .ok_or_else(|| format!("Plugin instance not found: {}", instance_id))
+}
+
+/// Wet/dry mix (percent) and output trim (dB) of one plugin slot. Atomics
+/// only — no plugin call, so no host thread.
+#[tauri::command]
+pub fn set_plugin_output(state: tauri::State<AppState>, instance_id: String, mix: f32, gain_db: f32) -> Result<(), String> {
+    instance(&state, &instance_id)?.set_output(mix, gain_db);
+    // "parameter…": saved by the autosave, but the chain view does not refetch mid-drag.
+    crate::app_events::emit_plugin_chain_changed("parameter_output", Some(&instance_id));
+    Ok(())
+}
+
+// ── Per-plugin presets, A/B, .vstpreset ─────────────────────────────────────
+// Everything that reads or writes plugin state runs on the plugin host thread.
+
+#[tauri::command]
+pub fn list_plugin_presets(state: tauri::State<AppState>, instance_id: String) -> Result<Vec<String>, String> {
+    Ok(state.preset_manager.list_plugin_presets(&instance(&state, &instance_id)?.get_info()))
+}
+
+/// Saves the plugin's current state under `name` (overwriting a preset of that name).
+#[tauri::command]
+pub async fn save_plugin_preset(state: tauri::State<'_, AppState>, instance_id: String, name: String) -> Result<(), String> {
+    let state = state.inner().clone();
+    crate::core::host_thread::run(move || {
+        // Until the deferred VST3 replay finishes, plugins still hold default state.
+        if !state.startup.vst3_restore_ready.load(Ordering::Acquire) {
+            return Err("Session restore is still finishing — try again in a moment".into());
+        }
+        let inst = instance(&state, &instance_id)?;
+        let info = inst.get_info();
+        let mut preset = crate::domain::preset::Preset::new(name.trim().to_string(), vec![info.clone()]);
+        let blob = inst.get_state_binary();
+        if !blob.is_empty() {
+            preset.plugin_chain[0].vst3_state = Some(blob);
+        }
+        state.preset_manager.save_plugin_preset(&info, &name, &preset).map_err(|e| format!("Failed to save preset: {e}"))
+    })
+    .await
+}
+
+/// Applies a saved preset of the same plugin: its state and parameters
+/// (not the slot's bypass, mix or trim).
+#[tauri::command]
+pub async fn load_plugin_preset(state: tauri::State<'_, AppState>, instance_id: String, name: String) -> Result<(), String> {
+    let state = state.inner().clone();
+    crate::core::host_thread::run(move || {
+        let inst = instance(&state, &instance_id)?;
+        let saved = state.preset_manager.load_plugin_preset(&inst.get_info(), &name).map_err(|e| e.to_string())?;
+        crate::core::session::apply_saved_settings(&inst, &saved);
+        crate::app_events::emit_plugin_chain_changed("plugin_preset", Some(&instance_id));
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub fn rename_plugin_preset(state: tauri::State<AppState>, instance_id: String, name: String, new_name: String) -> Result<(), String> {
+    let info = instance(&state, &instance_id)?.get_info();
+    state.preset_manager.rename_plugin_preset(&info, &name, &new_name).map_err(|e| format!("Failed to rename preset: {e}"))
+}
+
+#[tauri::command]
+pub fn delete_plugin_preset(state: tauri::State<AppState>, instance_id: String, name: String) -> Result<(), String> {
+    let info = instance(&state, &instance_id)?.get_info();
+    state.preset_manager.delete_plugin_preset(&info, &name).map_err(|e| format!("Failed to delete preset: {e}"))
+}
+
+/// A/B comparison: `copy` = copy the live slot to the other one, otherwise
+/// switch slots. Returns whether B is live.
+#[tauri::command]
+pub async fn plugin_ab(state: tauri::State<'_, AppState>, instance_id: String, copy: bool) -> Result<bool, String> {
+    let state = state.inner().clone();
+    crate::core::host_thread::run(move || {
+        let inst = instance(&state, &instance_id)?;
+        if copy {
+            inst.ab_copy().map_err(|e| e.to_string())?;
+            return Ok(inst.get_info().ab_b);
+        }
+        let b_live = inst.ab_toggle().map_err(|e| e.to_string())?;
+        crate::app_events::emit_plugin_chain_changed("plugin_ab", Some(&instance_id));
+        Ok(b_live)
+    })
+    .await
+}
+
+/// "Isolate": re-creates the plugin in its own process (or back in the
+/// app's), keeping its slot, settings and state. Called with the value it
+/// already has, it restarts the plugin — which is how an isolated plugin
+/// whose process crashed is brought back. Returns the new instance id.
+#[tauri::command]
+pub async fn set_plugin_isolated(state: tauri::State<'_, AppState>, instance_id: String, isolated: bool) -> Result<String, String> {
+    let state = state.inner().clone();
+    crate::core::host_thread::run(move || {
+        // Until the deferred VST3 replay finishes, plugins still hold default state.
+        if !state.startup.vst3_restore_ready.load(Ordering::Acquire) {
+            return Err("Session restore is still finishing — try again in a moment".into());
+        }
+        let am = &state.audio_manager;
+        let (rate, block) = (am.processing_rate(), am.get_config().buffer_size as usize);
+        let id = state
+            .plugin_manager
+            .set_isolated(&instance_id, isolated, rate, block)
+            .map_err(|e| format!("Failed to restart the plugin: {e}"))?;
+        crate::app_events::emit_plugin_chain_changed("isolate", Some(&id));
+        Ok(id)
+    })
+    .await
+}
+
+/// Applies a Steinberg `.vstpreset` file to a VST3 plugin.
+#[tauri::command]
+pub async fn import_vstpreset(state: tauri::State<'_, AppState>, instance_id: String, path: String) -> Result<(), String> {
+    let state = state.inner().clone();
+    crate::core::host_thread::run(move || {
+        let inst = instance(&state, &instance_id)?;
+        // A preset is a state blob plus a few bytes of header; anything
+        // bigger than this is not one.
+        const MAX_BYTES: u64 = 256 << 20;
+        let size = std::fs::metadata(&path).map_err(|e| format!("Cannot read '{path}': {e}"))?.len();
+        if size > MAX_BYTES {
+            return Err(format!("'{path}' is too large to be a preset ({size} bytes)"));
+        }
+        let file = std::fs::read(&path).map_err(|e| format!("Cannot read '{path}': {e}"))?;
+        inst.import_vstpreset(&file).map_err(|e| e.to_string())?;
+        crate::app_events::emit_plugin_chain_changed("plugin_preset", Some(&instance_id));
+        Ok(())
+    })
+    .await
+}
+
 #[tauri::command]
 pub fn rename_plugin(state: tauri::State<AppState>, instance_id: String, new_name: String) -> Result<(), String> {
     if let Some(inst) = state.plugin_manager.get_instance(&instance_id) {
@@ -133,16 +299,22 @@ pub fn rename_plugin(state: tauri::State<AppState>, instance_id: String, new_nam
     }
 }
 
+/// A plugin's parameters with their current values, read from the plugin
+/// (VST3/VST2/CLAP: UI-thread calls, so on the plugin host thread).
 #[tauri::command]
-pub fn get_plugin_parameters(
-    state: tauri::State<AppState>,
+pub async fn get_plugin_parameters(
+    state: tauri::State<'_, AppState>,
     instance_id: String,
-) -> Result<Vec<crate::plugins::types::PluginParameter>, String> {
-    if let Some(inst) = state.plugin_manager.get_instance(&instance_id) {
-        Ok(inst.get_info().parameters)
-    } else {
-        Err(format!("Plugin instance not found: {}", instance_id))
-    }
+) -> Result<Vec<crate::plugins::types::ParameterView>, String> {
+    let state = state.inner().clone();
+    crate::core::host_thread::run(move || {
+        state
+            .plugin_manager
+            .get_instance(&instance_id)
+            .map(|inst| inst.refresh_parameters())
+            .ok_or_else(|| format!("Plugin instance not found: {}", instance_id))
+    })
+    .await
 }
 
 /// Chain mutations all run on the plugin host thread, so they never wait on

@@ -38,7 +38,7 @@ interface PluginStore {
   isMutating: boolean;
 
   // Actions
-  scanPlugins: () => Promise<void>;
+  scanPlugins: (force?: boolean) => Promise<void>;
   addToChain: (plugin: PluginInfo) => Promise<void>;
   removeFromChain: (instanceId: string) => Promise<void>;
   toggleBypass: (instanceId: string) => Promise<void>;
@@ -64,7 +64,7 @@ export const usePluginStore = create<PluginStore>((set, get) => ({
   mutationCount: 0,
   isMutating: false,
 
-  scanPlugins: async () => {
+  scanPlugins: async (force) => {
     if (scanPluginsInFlight) {
       return scanPluginsInFlight;
     }
@@ -76,7 +76,7 @@ export const usePluginStore = create<PluginStore>((set, get) => ({
 
       set({ isScanning: true });
       try {
-        const plugins = await tauri.scanPlugins();
+        const plugins = await tauri.scanPlugins(force === true);
         set({ availablePlugins: plugins });
       } catch (error) {
         console.error('Failed to scan plugins:', error);

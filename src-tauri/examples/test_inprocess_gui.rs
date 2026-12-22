@@ -17,15 +17,16 @@ fn main() {
     for _ in 0..20 {
         let mut left = vec![0.0f32; 512];
         let mut right = vec![0.0f32; 512];
-        proc.process_stereo(&mut left, &mut right);
+        let _ = proc.process_stereo(&mut left, &mut right);
         std::thread::sleep(Duration::from_millis(20));
     }
 
     println!("Opening GUI...");
     let gui_flag: Arc<AtomicBool> = Arc::new(AtomicBool::new(true));
     let gui_hwnd: Arc<AtomicIsize> = Arc::new(AtomicIsize::new(0));
-    let controller = proc.editor_controller().expect("no edit controller");
-    app_lib::plugins::gui::vst3::win::open_gui_window(&controller, "In-process VST3", gui_flag.clone(), gui_hwnd.clone())
+    let (controller, reported) = proc.access().editor();
+    let controller = controller.expect("no edit controller");
+    app_lib::plugins::gui::vst3::win::open_gui_window(&controller, reported, "In-process VST3", gui_flag.clone(), gui_hwnd.clone())
         .expect("open_gui failed");
 
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -43,7 +44,7 @@ fn main() {
     for i in 0..100 {
         let mut left = vec![0.0f32; 512];
         let mut right = vec![0.0f32; 512];
-        proc.process_stereo(&mut left, &mut right);
+        let _ = proc.process_stereo(&mut left, &mut right);
         if i % 25 == 0 {
             println!("  still running, gui_flag={}", gui_flag.load(Ordering::Acquire));
         }

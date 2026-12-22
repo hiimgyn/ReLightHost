@@ -8,6 +8,8 @@ use ringbuf::{HeapRb, HeapProd, HeapCons, traits::{Producer, Consumer, Split, Ob
 use df::tract::{DfParams, DfTract, RuntimeParams};
 use tract_core::ndarray::{Array2, ArrayView2, ArrayViewMut2};
 
+use relight_addon_api::dsp::{finite_or_zero, glide, one_pole};
+use relight_addon_api::resample::Resampled;
 use relight_addon_api::{AddonDescriptor, AddonProcessor, AddonStatus, ParamSpec, Scale};
 
 const fn p(id: u32, name: &'static str, min: f32, max: f32, default: f32, unit: &'static str, scale: Scale) -> ParamSpec {
@@ -34,8 +36,8 @@ pub static ADDON: AddonDescriptor = AddonDescriptor {
     version: 2,
     params: ADDON_PARAMS,
     meters: ADDON_METERS,
-    sample_rates: &[48000],
-    create: |sr| DeepFilterProcessor::new(sr).map(|p| Box::new(p) as Box<dyn AddonProcessor>),
+    sample_rates: &[],
+    create,
     migrate: Some(migrate),
 };
 const _: () = assert!(relight_addon_api::check_params(ADDON_PARAMS, ADDON_METERS));
@@ -53,7 +55,25 @@ fn migrate(from: u32, params: &mut Vec<(u32, f32)>) {
     }
 }
 
+/// The processor for a host at `sample_rate`: bare at 48 kHz (no resampler
+/// in the path), resampled around the 48 kHz core at any other rate the
+/// resampler supports, `None` otherwise.
+fn create(sample_rate: f32) -> Option<Box<dyn AddonProcessor>> {
+    if (sample_rate - MODEL_RATE).abs() <= 1.0 {
+        return DeepFilterProcessor::spawn(false).map(|p| Box::new(p) as Box<dyn AddonProcessor>);
+    }
+    let wrapped = Resampled::new(sample_rate, MODEL_RATE as u32, || DeepFilterProcessor::spawn(true));
+    if wrapped.is_none() {
+        log::warn!("DeepFilterProcessor cannot run at {sample_rate} Hz — plugin will run in pass-through mode");
+    }
+    wrapped.map(|p| Box::new(p) as Box<dyn AddonProcessor>)
+}
+
+/// The rate the model runs at.
+const MODEL_RATE: f32 = 48_000.0;
 const HOP_SIZE: usize = 480; // 10ms frame at 48kHz
+/// Time constant of the mix and output-gain glides.
+const PARAM_SMOOTH_MS: f32 = 10.0;
 const RB_CAPACITY: usize = 48000; // 1 second buffer
 /// Dry→wet crossfade when the worker output resumes after an underrun (2 ms).
 const XFADE: usize = 96;
@@ -76,10 +96,6 @@ const fn margin(n: usize) -> usize {
 /// n = 64: 1248, 128: 1312, 256: 1440, 441: 1839, 480: 960, 512: 1440.
 const fn pipeline_latency(n: usize) -> usize {
     2 * HOP_SIZE + n - gcd(n, HOP_SIZE) + margin(n)
-}
-
-fn finite_or_zero(v: f32) -> f32 {
-    if v.is_finite() { v } else { 0.0 }
 }
 
 /// Worker lifecycle as `status` reports it.
@@ -121,6 +137,140 @@ impl HopModel for DfTract {
         if let Err(e) = self.init() {
             log::warn!("DeepFilterNet reset failed: {e}");
         }
+    }
+}
+
+/// Identical, non-silent hops (1 s) before a stereo stream counts as a mono
+/// source and the 1-channel model takes over.
+const MONO_AFTER: usize = 100;
+/// Hops a restarted model processes before its output is used: its STFT
+/// overlap needs one, and measured against a warm model its first valid hop
+/// is still ~12 dB worse (the deep filter's history is empty), the next on par.
+const MONO_PRIME: usize = 2;
+
+/// The stereo model, or — while L and R are bit-identical, as when the host
+/// feeds a mono microphone to both channels — a 1-channel model whose output
+/// goes to both sides (30 % less inference time). Both models delay by the
+/// same hop, so nothing outside sees the switch, and each change of model is
+/// a crossfade over one hop of output that both have computed.
+///
+/// A stream that starts identical runs mono from its first hop. One that
+/// becomes identical switches after `MONO_AFTER` hops; silence counts for
+/// neither, so a pause in a stereo source keeps the stereo model's memory.
+/// The first hop that differs switches back.
+struct MonoSwitch<M> {
+    stereo: M,
+    mono: M,
+    is_mono: bool,
+    /// Nothing processed since the last restart: the first hop picks the model.
+    fresh: bool,
+    /// Identical non-silent hops in a row while on the stereo model.
+    same_n: usize,
+    /// Hops the mono model has run alongside the stereo one.
+    shadow: usize,
+    /// The hop after the switch back to stereo: fade from the mono output.
+    fade_in: bool,
+    /// The previous hop's input, to prime the stereo model on the way back.
+    last: Array2<f32>,
+    scratch: Array2<f32>,
+    mono_in: Array2<f32>,
+    mono_out: Array2<f32>,
+}
+
+impl<M: HopModel> MonoSwitch<M> {
+    fn new(stereo: M, mono: M) -> Self {
+        let hop = |ch| Array2::zeros((ch, HOP_SIZE));
+        Self {
+            stereo,
+            mono,
+            is_mono: false,
+            fresh: true,
+            same_n: 0,
+            shadow: 0,
+            fade_in: false,
+            last: hop(2),
+            scratch: hop(2),
+            mono_in: hop(1),
+            mono_out: hop(1),
+        }
+    }
+
+    /// The mono model on L, into `mono_out`.
+    fn run_mono(&mut self, noisy: ArrayView2<f32>) -> Option<f32> {
+        self.mono_in.row_mut(0).assign(&noisy.row(0));
+        self.mono.process_hop(self.mono_in.view(), self.mono_out.view_mut())
+    }
+
+    /// Crossfades `enh` (the stereo model's hop) with `mono_out` over the hop.
+    fn fade(&self, enh: &mut ArrayViewMut2<f32>, to_mono: bool) {
+        for i in 0..HOP_SIZE {
+            let t = i as f32 / HOP_SIZE as f32;
+            let w = if to_mono { t } else { 1.0 - t };
+            for c in 0..2 {
+                enh[[c, i]] += w * (self.mono_out[[0, i]] - enh[[c, i]]);
+            }
+        }
+    }
+}
+
+impl<M: HopModel> HopModel for MonoSwitch<M> {
+    fn process_hop(&mut self, noisy: ArrayView2<f32>, mut enh: ArrayViewMut2<f32>) -> Option<f32> {
+        let same = noisy.row(0) == noisy.row(1);
+        if self.fresh {
+            (self.fresh, self.is_mono) = (false, same);
+        }
+        let snr = if self.is_mono {
+            // Also on the first hop that differs: the output is one hop
+            // behind, still the last identical hop's audio.
+            let snr = self.run_mono(noisy);
+            for c in 0..2 {
+                enh.row_mut(c).assign(&self.mono_out.row(0));
+            }
+            if !same {
+                // The stereo model missed everything since it last ran:
+                // restart it and give it the previous hop and this one, so
+                // its next is good (`MONO_PRIME`).
+                (self.is_mono, self.fade_in, self.same_n, self.shadow) = (false, true, 0, 0);
+                self.stereo.restart();
+                self.stereo.process_hop(self.last.view(), self.scratch.view_mut());
+                self.stereo.process_hop(noisy, self.scratch.view_mut());
+            }
+            snr
+        } else {
+            let snr = self.stereo.process_hop(noisy, enh.view_mut());
+            if self.fade_in {
+                // The first hop of stereo output. The mono model's version
+                // of it (made from L alone) is only there to fade from.
+                self.fade_in = false;
+                if self.run_mono(noisy).is_some() && snr.is_some() {
+                    self.fade(&mut enh, false);
+                }
+            }
+            if !same {
+                (self.same_n, self.shadow) = (0, 0);
+            } else {
+                self.same_n += usize::from(noisy.row(0).iter().any(|&v| v != 0.0));
+                if self.same_n + MONO_PRIME > MONO_AFTER {
+                    if self.shadow == 0 {
+                        self.mono.restart();
+                    }
+                    self.shadow += 1;
+                    if self.run_mono(noisy).is_some() && self.shadow > MONO_PRIME && snr.is_some() {
+                        self.fade(&mut enh, true);
+                        self.is_mono = true;
+                    }
+                }
+            }
+            snr
+        };
+        self.last.assign(&noisy);
+        snr
+    }
+
+    fn restart(&mut self) {
+        self.stereo.restart();
+        self.mono.restart();
+        (self.fresh, self.fade_in, self.same_n, self.shadow) = (true, false, 0, 0);
     }
 }
 
@@ -215,17 +365,28 @@ pub struct DeepFilterProcessor {
     /// Shared with the worker: see `Worker::flush`.
     flush: Arc<AtomicBool>,
     /// Waiting for the worker to finish a flush: push nothing to it, play
-    /// silence (a reset) or the aligned dry (a resync).
+    /// silence (a reset) or the aligned dry (a resync, or the model's
+    /// initial load).
     flushing: bool,
-    /// The flush is a resync after a stall, not a reset: keep playing dry.
+    /// The flush is a resync after a stall or the initial load, not a
+    /// reset: keep playing dry.
     resync: bool,
     latency: u32,
+    /// The block size varies by a sample from block to block (the host rate
+    /// is not 48 kHz, see `create`), so block ends don't stay on the grid
+    /// `pipeline_latency` counts on: the pipeline is `gcd(n, 480)` longer.
+    jitter: bool,
 
     // Parameters (shared with worker thread)
     atten_lim_bits: Arc<AtomicU32>,
     post_filter_bits: Arc<AtomicU32>,
     mix: f32,
     output_gain: f32,
+    /// `mix` and `output_gain` as applied: 10 ms glides, per sample.
+    mix_s: f32,
+    gain_s: f32,
+    /// Audio processed yet? Before that, set_parameter snaps the glides.
+    started: bool,
 
     // Live Metrics (reported from worker thread)
     last_vad_bits: Arc<AtomicU32>,
@@ -237,16 +398,18 @@ pub struct DeepFilterProcessor {
 }
 
 impl DeepFilterProcessor {
+    /// The 48 kHz core; `None` at any other rate (`create` resamples around it).
     pub fn new(sample_rate: f32) -> Option<Self> {
-        if (sample_rate - 48000.0).abs() > 1.0 {
-            log::warn!(
-                "DeepFilterProcessor requires 48 kHz; got {sample_rate} Hz — \
-                 plugin will run in pass-through mode to avoid pitch/speed artifacts"
-            );
+        if (sample_rate - MODEL_RATE).abs() > 1.0 {
             return None;
         }
+        Self::spawn(false)
+    }
 
+    /// The core with its worker thread. `jitter`: see the field.
+    fn spawn(jitter: bool) -> Option<Self> {
         let (mut this, mut w) = Self::unspawned();
+        this.jitter = jitter;
         let running = Arc::clone(&this.running);
         let state = Arc::clone(&this.state);
         let atten_lim = Arc::clone(&this.atten_lim_bits);
@@ -263,12 +426,19 @@ impl DeepFilterProcessor {
 
                 // Initialize DfTract entirely inside the worker thread (DfTract is !Send, so owning
                 // it solely on this thread satisfies Rust safety guarantees with zero unsafe code).
-                let mut r_params = RuntimeParams::default_with_ch(2);
-                r_params.atten_lim_db = 24.0;
-                r_params.post_filter_beta = POST_FILTER_DEFAULT;
-                r_params.post_filter = true;
+                // Both models up front: libDF bakes the channel count into
+                // the graphs, and loading one later would stall this thread
+                // (and the audio it serves) for the ~0.5 s that takes.
+                let params = DfParams::default();
+                let load = |ch: usize| {
+                    let mut r_params = RuntimeParams::default_with_ch(ch);
+                    r_params.atten_lim_db = 24.0;
+                    r_params.post_filter_beta = POST_FILTER_DEFAULT;
+                    r_params.post_filter = true;
+                    DfTract::new(params.clone(), &r_params)
+                };
 
-                let mut model = match DfTract::new(DfParams::default(), &r_params) {
+                let mut model = match load(2).and_then(|stereo| Ok(MonoSwitch::new(stereo, load(1)?))) {
                     Ok(m) => m,
                     Err(e) => {
                         // `_stop` makes process() pass audio through.
@@ -289,11 +459,13 @@ impl DeepFilterProcessor {
                     if current_atten != last_atten {
                         // Below 0.01 dB libDF switches to a zero-delay bypass,
                         // a hop out of step with every other setting.
-                        model.set_atten_lim(current_atten.max(0.1));
+                        model.stereo.set_atten_lim(current_atten.max(0.1));
+                        model.mono.set_atten_lim(current_atten.max(0.1));
                         last_atten = current_atten;
                     }
                     if current_post != last_post {
-                        model.set_pf_beta(current_post);
+                        model.stereo.set_pf_beta(current_post);
+                        model.mono.set_pf_beta(current_post);
                         last_post = current_post;
                     }
                     if !w.step(&mut model) {
@@ -348,11 +520,15 @@ impl DeepFilterProcessor {
             flushing: true,
             resync: false,
             latency: pipeline_latency(HOP_SIZE) as u32,
+            jitter: false,
 
             atten_lim_bits: bits(24.0),
             post_filter_bits: bits(POST_FILTER_DEFAULT),
             mix: 1.0,
             output_gain: 1.0,
+            mix_s: 1.0,
+            gain_s: 1.0,
+            started: false,
 
             last_vad_bits,
             state,
@@ -362,8 +538,13 @@ impl DeepFilterProcessor {
         (this, worker)
     }
 
+    /// `pipeline_latency(n)`, plus the slack a jittering block size needs.
+    fn pipeline_len(&self, n: usize) -> usize {
+        pipeline_latency(n) + if self.jitter { gcd(n, HOP_SIZE) } else { 0 }
+    }
+
     /// Fresh pipeline for block size `n`, right after a flush (the worker's
-    /// input is empty), `pipeline_latency(n)` long from the first block:
+    /// input is empty), `pipeline_len(n)` long from the first block:
     /// `warmup` entries cover the blocks before the first hop can be back
     /// plus the margin, then the hop the worker's first output is aligned
     /// to, then `e` zeros that also go to the worker. After a reset `dry_*`
@@ -372,7 +553,7 @@ impl DeepFilterProcessor {
     /// first worker sample is due on a fixed block, so a late one is an
     /// ordinary underrun.
     fn prime(&mut self, n: usize) {
-        let len = pipeline_latency(n);
+        let len = self.pipeline_len(n);
         let warmup = HOP_SIZE.div_ceil(n) * n + margin(n);
         let e = len - HOP_SIZE - warmup;
         for q in [&mut self.dry_l, &mut self.dry_r] {
@@ -433,7 +614,9 @@ impl AddonProcessor for DeepFilterProcessor {
         // in `dry_*`. Past the normal pipeline + this block + 3 hops, resync
         // instead of letting it ratchet toward the 1 s ring size: flush the
         // backlog and re-prime to exactly `pipeline_latency(n)`.
-        let max_pipeline = pipeline_latency(n) + gcd(n, HOP_SIZE) + n + 3 * HOP_SIZE;
+        let max_pipeline = self.pipeline_len(n) + gcd(n, HOP_SIZE) + n + 3 * HOP_SIZE;
+        self.started = true;
+        let k = one_pole(PARAM_SMOOTH_MS, MODEL_RATE);
         if !self.flushing && self.dry_l.len() + n > max_pipeline {
             self.flush.store(true, Ordering::Release);
             self.flushing = true;
@@ -449,6 +632,18 @@ impl AddonProcessor for DeepFilterProcessor {
             let busy = self.flush.load(Ordering::Acquire);
             self.cons_from_worker.clear();
             if busy {
+                if !self.resync && self.state.load(Ordering::Relaxed) == LOADING {
+                    // The model is still loading: not silence but the dry
+                    // signal, through `dry_*` as a delay line of the length
+                    // the pipeline will have, so the wet fades in later
+                    // without a jump in time.
+                    self.resync = true;
+                    let len = self.pipeline_len(n);
+                    for q in [&mut self.dry_l, &mut self.dry_r] {
+                        q.clear();
+                        q.resize(len, 0.0);
+                    }
+                }
                 if self.resync {
                     // `dry_*` as a delay line: the aligned dry, no gap.
                     for i in 0..n {
@@ -457,25 +652,23 @@ impl AddonProcessor for DeepFilterProcessor {
                             self.dry_r.push_back(finite_or_zero(right[i]));
                         }
                     }
-                    let gain = self.output_gain;
                     for i in 0..n {
-                        left[i] = self.dry_l.pop_front().unwrap_or(0.0) * gain;
-                        right[i] = self.dry_r.pop_front().unwrap_or(0.0) * gain;
+                        glide(&mut self.mix_s, self.mix, k);
+                        glide(&mut self.gain_s, self.output_gain, k);
+                        left[i] = self.dry_l.pop_front().unwrap_or(0.0) * self.gain_s;
+                        right[i] = self.dry_r.pop_front().unwrap_or(0.0) * self.gain_s;
                     }
                     self.latency = self.dry_l.len() as u32;
                 } else {
                     left.fill(0.0);
                     right.fill(0.0);
-                    self.latency = pipeline_latency(n) as u32;
+                    self.latency = self.pipeline_len(n) as u32;
                 }
                 return;
             }
             self.flushing = false;
             self.prime(n);
         }
-
-        let mix = self.mix;
-        let gain = self.output_gain;
 
         for i in 0..n {
             // Sanitised in place: the live-input fallback below plays it.
@@ -502,6 +695,10 @@ impl AddonProcessor for DeepFilterProcessor {
         self.dry_ahead = self.dry_ahead.saturating_sub(trimmed);
         self.dry_only = self.dry_only.saturating_sub(trimmed);
         for i in 0..n {
+            // Per sample: a per-block step in either is zipper noise.
+            glide(&mut self.mix_s, self.mix, k);
+            glide(&mut self.gain_s, self.output_gain, k);
+            let (mix, gain) = (self.mix_s, self.gain_s);
             if self.warmup > 0 {
                 // No worker sample yet: zeros after a reset, dry after a resync.
                 self.warmup -= 1;
@@ -571,11 +768,17 @@ impl AddonProcessor for DeepFilterProcessor {
             2 => {
                 // Mix (0.0 to 1.0)
                 self.mix = value.clamp(0.0, 1.0);
+                if !self.started {
+                    self.mix_s = self.mix;
+                }
             }
             3 => {
                 // Output Gain (-24.0 to +12.0 dB)
                 let db = value.clamp(-24.0, 12.0);
                 self.output_gain = 10.0_f32.powf(db / 20.0);
+                if !self.started {
+                    self.gain_s = self.output_gain;
+                }
             }
             _ => {}
         }
@@ -583,15 +786,20 @@ impl AddonProcessor for DeepFilterProcessor {
 
     /// Drops everything queued (both rings, the dry copy, the model's
     /// memory) so un-bypassing doesn't replay stale audio. Doesn't wait for
-    /// the worker: `process` plays silence until the worker has flushed.
+    /// the worker: `process` plays silence until the worker has flushed
+    /// (or, with the model still loading, the dry signal from here on).
     fn reset(&mut self) {
         self.flush.store(true, Ordering::Release);
         self.flushing = true;
         self.resync = false; // silence, not the stale dry
+        self.dry_l.clear();
+        self.dry_r.clear();
+        self.mix_s = self.mix;
+        self.gain_s = self.output_gain;
         self.last_vad_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
     }
 
-    /// The pipeline length as of the last block: `pipeline_latency` of the
+    /// The pipeline length as of the last block: `pipeline_len` of the
     /// block size; underruns don't add to it.
     fn latency_samples(&self) -> u32 { self.latency }
 }
@@ -718,9 +926,119 @@ mod tests {
     }
 
     #[test]
-    fn deep_filter_rejects_non_48k() {
-        assert!(DeepFilterProcessor::new(44100.0).is_none());
-        assert!(DeepFilterProcessor::new(96000.0).is_none());
+    fn runs_resampled_at_other_rates() {
+        assert!(DeepFilterProcessor::new(44100.0).is_none(), "the bare core is 48 kHz only");
+        assert!(create(12_345.0).is_none(), "no resampler for this ratio");
+        let mut df = create(44_100.0).expect("44.1 kHz runs resampled");
+        for _ in 0..20 {
+            let (mut l, mut r) = (vec![0.05f32; 512], vec![-0.05f32; 512]);
+            df.process(&mut l, &mut r, &mut [0.0]);
+            assert!(l.iter().chain(&r).all(|v| v.is_finite()));
+        }
+        assert!(df.latency_samples() > 882, "latency {}", df.latency_samples());
+    }
+
+    /// While the model loads, the output is the input delayed by the
+    /// pipeline's length — not silence — and stays exactly that when the
+    /// worker comes up: no gap, no jump (the fake model's wet is the dry).
+    #[test]
+    fn initial_load_plays_the_aligned_dry() {
+        for n in [128, 256, 480, 512] {
+            let (df, w) = DeepFilterProcessor::unspawned();
+            let mut h = Harness { df, w, model: PrevHop::new(2) };
+            let loading = 40;
+            let mut out = Vec::new();
+            for k in 0..loading + 48_000 / n {
+                // The worker (the model) only comes up after `loading` blocks.
+                out.extend(h.ramp_block(n, k, k < loading));
+                if k < loading {
+                    assert_eq!(h.df.status(), AddonStatus::Loading);
+                }
+                assert_eq!(h.df.latency_samples() as usize, want_latency(n), "n={n} block {k}");
+            }
+            assert_eq!(h.df.status(), AddonStatus::Ok);
+            assert_same(&out, &ideal(n, out.len()), &format!("n={n}"));
+        }
+    }
+
+    /// A reset (un-bypass) while the model is still loading must not replay
+    /// what the delay line held before it.
+    #[test]
+    fn reset_while_loading_drops_the_stale_dry() {
+        let n = 256;
+        let (df, w) = DeepFilterProcessor::unspawned();
+        let mut h = Harness { df, w, model: PrevHop::new(2) };
+        for _ in 0..20 {
+            h.df.process(&mut vec![9.0f32; n], &mut vec![9.0f32; n], &mut [0.0]);
+        }
+        h.df.reset();
+        let out: Vec<f32> = (0..40).flat_map(|k| h.ramp_block(n, k, k < 10)).collect();
+        assert_same(&out, &ideal(n, out.len()), "after the reset");
+    }
+
+    /// At a host rate other than 48 kHz the block size alternates (557/558
+    /// for 512 at 44.1 kHz), wherever the pipeline was primed: no underrun,
+    /// constant latency, and the output is the ramp delayed by exactly it.
+    #[test]
+    fn jittering_block_sizes_never_underrun() {
+        for (first, pattern) in [(0, [557usize, 558, 557, 557]), (1, [558, 557, 558, 558]), (0, [69, 70, 70, 70])] {
+            let mut h = Harness::new();
+            h.df.jitter = true;
+            let (mut t, mut out, mut lat) = (0usize, Vec::new(), 0);
+            for k in 0..400 {
+                let n = pattern[(k + first) % 4];
+                let mut l: Vec<f32> = (0..n).map(|i| (t + i + 1) as f32).collect();
+                let mut r: Vec<f32> = l.iter().map(|v| -v).collect();
+                h.df.process(&mut l, &mut r, &mut [0.0]);
+                h.worker();
+                assert_eq!(h.df.dry_ahead, 0, "{pattern:?}: underrun in block {k}");
+                if k == 0 {
+                    lat = h.df.latency_samples() as usize;
+                    assert_eq!(lat, want_latency(n) + gcd(n, 480));
+                }
+                assert_eq!(h.df.latency_samples() as usize, lat, "{pattern:?}: block {k}");
+                out.extend(l);
+                t += n;
+            }
+            let want: Vec<f32> = (0..out.len()).map(|t| if t < lat { 0.0 } else { (t - lat + 1) as f32 }).collect();
+            assert_same(&out, &want, &format!("{pattern:?}"));
+        }
+    }
+
+    /// Mix and output gain glide per sample: a jump in either never steps
+    /// the output by more than a 10 ms glide allows.
+    #[test]
+    fn mix_and_gain_changes_are_click_free() {
+        let n = 256;
+        let mut h = Harness::new();
+        h.model.mute = true; // wet = silence, dry = 1.0: the output is (1 − mix) · gain
+        let block = |h: &mut Harness| {
+            let (mut l, mut r) = (vec![1.0f32; n], vec![1.0f32; n]);
+            h.df.process(&mut l, &mut r, &mut [0.0]);
+            h.worker();
+            l
+        };
+        h.df.set_parameter(2, 0.0);
+        for _ in 0..40 {
+            block(&mut h);
+        }
+        let mut out = block(&mut h);
+        assert_eq!(out[n - 1], 1.0, "settled at mix 0, gain 0 dB");
+        h.df.set_parameter(2, 1.0);
+        for _ in 0..10 {
+            out.extend(block(&mut h));
+        }
+        h.df.set_parameter(2, 0.0);
+        h.df.set_parameter(3, 12.0);
+        for _ in 0..60 {
+            out.extend(block(&mut h));
+        }
+        let step = out.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
+        // The largest target jump here is 3.98 (gain 1 → 3.98 at mix 0); one
+        // sample of a 10 ms glide moves 1/480 of it.
+        assert!(step < 0.01, "max step {step}");
+        assert_eq!(*out.last().unwrap(), 10f32.powf(12.0 / 20.0), "reaches the target exactly");
+        assert_eq!((h.df.mix_s, h.df.gain_s), (h.df.mix, h.df.output_gain));
     }
 
     #[test]
@@ -749,16 +1067,41 @@ mod tests {
         assert!((0.0..=1.0).contains(&vad), "VAD must be in [0.0, 1.0]");
     }
 
+    /// Speech-like test signal: syllables of a 120 Hz harmonic series (4 a
+    /// second) over white noise 30 dB down.
+    fn speechish(n: usize, seed: u32) -> Vec<f32> {
+        use crate::golden_helpers::lcg;
+        let noise = lcg(seed, n);
+        (0..n)
+            .map(|i| {
+                let t = i as f32 / 48_000.0;
+                let tau = std::f32::consts::TAU;
+                let syllable = (0.5 - 0.5 * (tau * 4.0 * t).cos()).powi(2);
+                let voice: f32 = (1..=20).map(|h| (tau * 120.0 * h as f32 * t).sin() / h as f32).sum();
+                0.2 * syllable * voice + 0.01 * noise[i]
+            })
+            .collect()
+    }
+
     /// Fake model: its "enhanced" output is the previous hop, exactly what
     /// libDF's STFT delay gives, so the pipeline output is bit-exact.
     /// `mute` makes it output silence instead (a wet unlike the dry).
     struct PrevHop {
         prev: Array2<f32>,
         mute: bool,
+        /// Hops processed.
+        runs: usize,
+    }
+
+    impl PrevHop {
+        fn new(channels: usize) -> Self {
+            Self { prev: Array2::zeros((channels, HOP_SIZE)), mute: false, runs: 0 }
+        }
     }
 
     impl HopModel for PrevHop {
         fn process_hop(&mut self, noisy: ArrayView2<f32>, mut enh: ArrayViewMut2<f32>) -> Option<f32> {
+            self.runs += 1;
             enh.assign(&self.prev);
             if self.mute {
                 enh.fill(0.0);
@@ -782,16 +1125,22 @@ mod tests {
 
     /// The audio side driven against the real worker loop with a `PrevHop`
     /// model, run by hand between blocks (an instant worker).
-    struct Harness {
+    struct Harness<M = PrevHop> {
         df: DeepFilterProcessor,
         w: Worker,
-        model: PrevHop,
+        model: M,
     }
 
     impl Harness {
         fn new() -> Self {
+            Self::with(PrevHop::new(2))
+        }
+    }
+
+    impl<M: HopModel> Harness<M> {
+        fn with(model: M) -> Self {
             let (df, w) = DeepFilterProcessor::unspawned();
-            let mut h = Self { df, w, model: PrevHop { prev: Array2::zeros((2, HOP_SIZE)), mute: false } };
+            let mut h = Self { df, w, model };
             h.worker(); // the start-up flush: "model loaded"
             h
         }
@@ -825,6 +1174,172 @@ mod tests {
         if let Some(t) = (0..got.len()).find(|&t| got[t] != want[t]) {
             let lo = t.saturating_sub(3);
             panic!("{what}: first mismatch at {t}: got {:?}, want {:?}", &got[lo..(t + 4).min(got.len())], &want[lo..(t + 4).min(want.len())]);
+        }
+    }
+
+    /// Hop `k` of a stream: `mono` = both channels the same, else R = −L.
+    fn hop_of(k: usize, mono: bool) -> Array2<f32> {
+        Array2::from_shape_fn((2, HOP_SIZE), |(c, i)| (k * HOP_SIZE + i + 1) as f32 * if c == 1 && !mono { -1.0 } else { 1.0 })
+    }
+
+    /// Which model runs when: mono from the first hop of an identical
+    /// stream, stereo from the first hop that differs, mono again only
+    /// after a second of identical audio (silence doesn't count).
+    #[test]
+    fn mono_switch_follows_the_channels() {
+        let mut m = MonoSwitch::new(PrevHop::new(2), PrevHop::new(1));
+        let mut enh = Array2::zeros((2, HOP_SIZE));
+        let mut k = 0;
+        let step = |m: &mut MonoSwitch<PrevHop>, hop: &Array2<f32>, enh: &mut Array2<f32>| {
+            m.process_hop(hop.view(), enh.view_mut());
+        };
+        for _ in 0..50 {
+            step(&mut m, &hop_of(k, true), &mut enh);
+            k += 1;
+            assert!(m.is_mono);
+            assert_eq!(enh.row(0), enh.row(1));
+        }
+        assert_eq!((m.mono.runs, m.stereo.runs), (50, 0), "an identical stream never runs the stereo model");
+
+        step(&mut m, &hop_of(k, false), &mut enh);
+        k += 1;
+        assert!(!m.is_mono, "the first hop that differs switches back");
+        assert_eq!(enh, hop_of(k - 2, true), "its output is still the last identical hop");
+        step(&mut m, &hop_of(k, false), &mut enh);
+        k += 1;
+        assert_eq!(enh.row(0), hop_of(k - 2, false).row(0), "the stereo model's first hop: L exact");
+        let want = hop_of(k - 2, false);
+        assert_eq!(enh[[1, 0]], want[[0, 0]], "R: the fade starts from the mono output");
+        let last = HOP_SIZE - 1;
+        assert!((enh[[1, last]] - want[[1, last]]).abs() <= 2.0 * want[[0, last]] / HOP_SIZE as f32 + 1.0, "R: and ends a step from its own");
+        step(&mut m, &hop_of(k, false), &mut enh);
+        k += 1;
+        assert_eq!(enh, hop_of(k - 2, false), "stereo from then on");
+
+        // A pause: silence is identical, but says nothing about the source.
+        let (mono_runs, silence) = (m.mono.runs, Array2::zeros((2, HOP_SIZE)));
+        for _ in 0..3 * MONO_AFTER {
+            step(&mut m, &silence, &mut enh);
+        }
+        assert!(!m.is_mono && m.mono.runs == mono_runs, "silence switched to mono");
+
+        for n in 1..=MONO_AFTER + 1 {
+            assert!(!m.is_mono, "switched after only {} identical hops", n - 1);
+            step(&mut m, &hop_of(k, true), &mut enh);
+            k += 1;
+            if n > 1 {
+                assert_eq!(enh, hop_of(k - 2, true), "hop {n}: exact through the switch");
+            }
+        }
+        assert!(m.is_mono, "a second of identical audio switches to mono");
+        assert_eq!(m.mono.runs, mono_runs + MONO_PRIME + 1, "the mono model is primed for {MONO_PRIME} hops only");
+        let stereo_runs = m.stereo.runs;
+        step(&mut m, &hop_of(k, true), &mut enh);
+        assert_eq!(enh, hop_of(k - 1, true));
+        assert_eq!(m.stereo.runs, stereo_runs);
+
+        m.restart();
+        step(&mut m, &hop_of(0, false), &mut enh);
+        assert!(!m.is_mono, "after a restart the first hop picks the model");
+    }
+
+    /// Through the whole pipeline: the switches change neither the latency
+    /// nor the alignment, and leave no gap — the output is the input delayed
+    /// by exactly the latency, but for R during the one hop it fades from
+    /// the mono model's output (L) to the stereo model's.
+    #[test]
+    fn mono_switches_keep_latency_and_alignment() {
+        for n in [128, 256, 480, 512] {
+            let mut h = Harness::with(MonoSwitch::new(PrevHop::new(2), PrevHop::new(1)));
+            let lat = want_latency(n);
+            // Identical, different from 0.5 s, identical from 1 s, different from 3 s.
+            let stereo_at = |t: usize| (24_000..48_000).contains(&t) || t >= 144_000;
+            let (mut out_l, mut out_r, mut modes) = (Vec::new(), Vec::new(), Vec::new());
+            for k in 0..192_000 / n {
+                let mut l: Vec<f32> = (0..n).map(|i| (k * n + i + 1) as f32).collect();
+                let mut r: Vec<f32> = (0..n).map(|i| if stereo_at(k * n + i) { -l[i] } else { l[i] }).collect();
+                h.df.process(&mut l, &mut r, &mut [0.0]);
+                h.worker();
+                assert_eq!(h.df.latency_samples() as usize, lat, "n={n} block {k}: latency");
+                assert_eq!(h.df.dry_ahead, 0, "n={n} block {k}: underrun");
+                out_l.extend(l);
+                out_r.extend(r);
+                modes.push(h.model.is_mono);
+            }
+            let mode_at = |t: usize| modes[t / n];
+            assert!(mode_at(23_000), "n={n}: an identical stream starts mono");
+            assert!(!mode_at(24_000 + 480 + n), "n={n}: stereo within a hop of the first sample that differs");
+            assert!(!mode_at(48_000 + 100 * 480 - n - 1), "n={n}: mono again too early");
+            assert!(mode_at(48_000 + 103 * 480 + n), "n={n}: not mono again after a second");
+            assert!(!mode_at(144_000 + 480 + n), "n={n}: stereo again");
+
+            assert_same(&out_l, &ideal(n, out_l.len()), &format!("n={n} L"));
+            // The worker's hops start `e` priming zeros before the input (see `prime`).
+            let e = lat - 480 - (480usize.div_ceil(n) * n + want_margin(n));
+            let fade_hop = |t: usize| [24_000usize, 144_000].iter().any(|&d| (d + e) / 480 == (t + e) / 480);
+            for (src, &got) in out_r[lat..].iter().enumerate() {
+                let want = (src + 1) as f32 * if stereo_at(src) { -1.0 } else { 1.0 };
+                if fade_hop(src) {
+                    assert!(got.abs() <= want.abs(), "n={n}: R of input sample {src} in the fade: {got}");
+                } else {
+                    assert_eq!(got, want, "n={n}: R of input sample {src}");
+                }
+            }
+        }
+    }
+
+    /// The real models through both switches: the mono model's output goes
+    /// to both sides, and neither switch steps the output by more than the
+    /// signal does there anyway — the same hops (a syllable's peak) from a
+    /// stereo model that never switches, with 10 % for the two models'
+    /// different histories.
+    #[test]
+    #[ignore]
+    fn real_model_mono_switches_do_not_click() {
+        let load = |ch: usize| {
+            let mut rp = RuntimeParams::default_with_ch(ch);
+            rp.atten_lim_db = 24.0;
+            rp.post_filter_beta = POST_FILTER_DEFAULT;
+            rp.post_filter = true;
+            DfTract::new(DfParams::default(), &rp).unwrap()
+        };
+        let (mut m, mut plain) = (MonoSwitch::new(load(2), load(1)), load(2));
+        // Syllable peaks are at hops 12.5 + 25 k: both switches land on one.
+        let (to_mono, to_stereo, hops) = (112, 362, 450);
+        let (a, b) = (speechish(hops * HOP_SIZE, 1), speechish(hops * HOP_SIZE, 2));
+        let mut enh = Array2::zeros((2, HOP_SIZE));
+        let (mut out_l, mut out_r, mut slowest) = (Vec::new(), Vec::new(), (0.0f64, 0));
+        let (mut ref_l, mut ref_r) = (Vec::new(), Vec::new());
+        for k in 0..hops {
+            let mono = (to_mono..to_stereo).contains(&k);
+            let noisy = Array2::from_shape_fn((2, HOP_SIZE), |(c, i)| if c == 0 || mono { a[k * HOP_SIZE + i] } else { b[k * HOP_SIZE + i] });
+            let t = std::time::Instant::now();
+            assert!(m.process_hop(noisy.view(), enh.view_mut()).is_some());
+            let ms = t.elapsed().as_secs_f64() * 1e3;
+            if ms > slowest.0 {
+                slowest = (ms, k);
+            }
+            assert_eq!(m.is_mono, (to_mono + MONO_AFTER..to_stereo).contains(&k), "hop {k}");
+            if m.is_mono && k > to_mono + MONO_AFTER {
+                assert_eq!(enh.row(0), enh.row(1), "hop {k}: mono output differs between the sides");
+            }
+            out_l.extend(enh.row(0).iter().copied());
+            out_r.extend(enh.row(1).iter().copied());
+            assert!(plain.process_hop(noisy.view(), enh.view_mut()).is_some());
+            ref_l.extend(enh.row(0).iter().copied());
+            ref_r.extend(enh.row(1).iter().copied());
+        }
+        eprintln!("slowest hop: {:.2} ms (hop {})", slowest.0, slowest.1);
+        let step = |x: &[f32], hops: std::ops::Range<usize>| {
+            x[hops.start * HOP_SIZE - 1..hops.end * HOP_SIZE + 1].windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max)
+        };
+        // Stereo → mono fades in hop 212; mono → stereo in hop 363.
+        for (what, fade) in [("to mono", to_mono + MONO_AFTER), ("to stereo", to_stereo + 1)] {
+            for (side, x, plain) in [("L", &out_l, &ref_l), ("R", &out_r, &ref_r)] {
+                let (at, want) = (step(x, fade - 1..fade + 2), step(plain, fade - 1..fade + 2));
+                eprintln!("{what} {side}: largest step {at:.5} at the switch, {want:.5} without one");
+                assert!(at <= 1.1 * want, "{what} {side}: step {at} at the switch, {want} without one");
+            }
         }
     }
 
@@ -1057,7 +1572,7 @@ mod tests {
     fn loading_until_the_model_is_ready() {
         let (df, mut w) = DeepFilterProcessor::unspawned();
         assert_eq!(df.status(), AddonStatus::Loading);
-        let mut model = PrevHop { prev: Array2::zeros((2, HOP_SIZE)), mute: false };
+        let mut model = PrevHop::new(2);
         while w.step(&mut model) {}
         assert_eq!(df.status(), AddonStatus::Ok);
     }

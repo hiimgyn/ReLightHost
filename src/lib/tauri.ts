@@ -78,6 +78,25 @@ export async function getVUData(): Promise<VUData> {
   return invoke('get_vu_data');
 }
 
+/** Host tempo handed to plugins, in BPM. */
+export async function getTempo(): Promise<number> {
+  return invoke('get_tempo');
+}
+
+/** Sets the host tempo; resolves to the (clamped) tempo now in effect. */
+export async function setTempo(bpm: number): Promise<number> {
+  return invoke('set_tempo', { bpm });
+}
+
+/** `[input, output]`: whether each WASAPI leg follows the Windows default device. */
+export async function getFollowDefaultDevice(): Promise<[boolean, boolean]> {
+  return invoke('get_follow_default_device');
+}
+
+export async function setFollowDefaultDevice(input: boolean, output: boolean): Promise<void> {
+  return invoke('set_follow_default_device', { input, output });
+}
+
 // Preset Commands
 export async function listPresets(): Promise<string[]> {
   return invoke('list_presets');
@@ -97,8 +116,9 @@ export async function deletePreset(name: string): Promise<void> {
 }
 
 // Plugin Commands
-export async function scanPlugins(): Promise<PluginInfo[]> {
-  return invoke('scan_plugins');
+/** `force`: also retry plugins whose metadata probe failed on an earlier scan. */
+export async function scanPlugins(force = false): Promise<PluginInfo[]> {
+  return invoke('scan_plugins', { force });
 }
 
 export async function loadPlugin(pluginInfo: PluginInfo): Promise<string> {
@@ -175,4 +195,78 @@ export async function getPluginScope(instanceId: string): Promise<[number, numbe
 
 export async function getPluginParameters(instanceId: string): Promise<import('./types').PluginParameter[]> {
   return invoke('get_plugin_parameters', { instanceId });
+}
+
+// Control Commands (global hotkeys + MIDI control input)
+export async function getControlSettings(): Promise<import('./types').ControlSettings> {
+  return invoke('get_control_settings');
+}
+
+/** An empty accelerator clears the hotkey. Rejects when it cannot be registered. */
+export async function setHotkey(action: import('./types').ControlAction, accelerator: string): Promise<void> {
+  return invoke('set_hotkey', { action, accelerator });
+}
+
+/** Re-scans MIDI inputs and re-opens the configured one. */
+export async function listMidiInputs(): Promise<{ inputs: string[]; status: import('./types').MidiStatus }> {
+  return invoke('list_midi_inputs');
+}
+
+export async function setMidiInput(device: string | null): Promise<import('./types').MidiStatus> {
+  return invoke('set_midi_input', { device });
+}
+
+/** Maps the next MIDI control moved to `target`; null cancels. */
+export async function midiLearn(target: import('./types').MidiTarget | null): Promise<void> {
+  return invoke('midi_learn', { target });
+}
+
+export async function removeMidiMapping(index: number): Promise<void> {
+  return invoke('remove_midi_mapping', { index });
+}
+
+/** `setPluginParameter` for the generic parameter panel: resolves to the plugin's own text for the new value. */
+export async function setPluginParameterText(instanceId: string, paramId: number, value: number): Promise<string> {
+  return invoke('set_plugin_parameter_text', { instanceId, paramId, value });
+}
+
+/** Wet/dry mix in percent and output trim in dB of one plugin slot. */
+export async function setPluginOutput(instanceId: string, mix: number, gainDb: number): Promise<void> {
+  return invoke('set_plugin_output', { instanceId, mix, gainDb });
+}
+
+// Per-plugin presets, A/B, .vstpreset
+export async function listPluginPresets(instanceId: string): Promise<string[]> {
+  return invoke('list_plugin_presets', { instanceId });
+}
+
+export async function savePluginPreset(instanceId: string, name: string): Promise<void> {
+  return invoke('save_plugin_preset', { instanceId, name });
+}
+
+export async function loadPluginPreset(instanceId: string, name: string): Promise<void> {
+  return invoke('load_plugin_preset', { instanceId, name });
+}
+
+export async function renamePluginPreset(instanceId: string, name: string, newName: string): Promise<void> {
+  return invoke('rename_plugin_preset', { instanceId, name, newName });
+}
+
+export async function deletePluginPreset(instanceId: string, name: string): Promise<void> {
+  return invoke('delete_plugin_preset', { instanceId, name });
+}
+
+/** A/B: `copy` copies the live slot to the other one, otherwise switches slots. Resolves to whether B is live. */
+export async function pluginAb(instanceId: string, copy: boolean): Promise<boolean> {
+  return invoke('plugin_ab', { instanceId, copy });
+}
+
+/** Re-creates the plugin in its own process (or back in the app's); with the
+ *  value it already has, restarts it. Resolves to the new instance id. */
+export async function setPluginIsolated(instanceId: string, isolated: boolean): Promise<string> {
+  return invoke('set_plugin_isolated', { instanceId, isolated });
+}
+
+export async function importVstPreset(instanceId: string, path: string): Promise<void> {
+  return invoke('import_vstpreset', { instanceId, path });
 }

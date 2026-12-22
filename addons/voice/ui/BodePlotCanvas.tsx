@@ -6,6 +6,7 @@ interface BodePlotCanvasProps {
   lowGain: number;   // -12 to +12 dB
   midGain: number;   // -12 to +12 dB
   highGain: number;  // -12 to +12 dB
+  highPass?: number; // Hz; 20 or less = off
   onLowGainChange?: (val: number) => void;
   onMidGainChange?: (val: number) => void;
   onHighGainChange?: (val: number) => void;
@@ -16,6 +17,7 @@ export const BodePlotCanvas: React.FC<BodePlotCanvasProps> = ({
   lowGain,
   midGain,
   highGain,
+  highPass = 20,
   onLowGainChange,
   onMidGainChange,
   onHighGainChange,
@@ -128,7 +130,8 @@ export const BodePlotCanvas: React.FC<BodePlotCanvasProps> = ({
     for (let i = 0; i <= numPoints; i++) {
       const logF = LOG_MIN + (i / numPoints) * LOG_SPAN;
       const f = Math.pow(10, logF);
-      const totalDb = voiceEqDb(lowGain, midGain, highGain, f, sampleRate);
+      // Clamped to the plot: the high-pass falls far below it.
+      const totalDb = Math.max(MIN_DB, voiceEqDb(lowGain, midGain, highGain, f, sampleRate, highPass));
       curvePoints.push([toX(f), toY(totalDb)]);
     }
 
@@ -188,7 +191,7 @@ export const BodePlotCanvas: React.FC<BodePlotCanvasProps> = ({
     });
 
     ctx.restore();
-  }, [lowGain, midGain, highGain, accentColor, isDark, sampleRate]);
+  }, [lowGain, midGain, highGain, highPass, accentColor, isDark, sampleRate]);
 
   // Pointer drag on nodes
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {

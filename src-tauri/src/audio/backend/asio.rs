@@ -2,11 +2,13 @@
 
 use std::ffi::c_void;
 use std::ops::Range;
-use std::sync::atomic::Ordering;
-use std::sync::{LazyLock, Once};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Once};
 use asio_sys::{Asio, AsioSampleType, BufferPreference, CallbackInfo, Driver};
 use ringbuf::{HeapProd, HeapCons, traits::Producer};
-use crate::audio::mixer::{BacklogTrimmer, MixerState, StereoFrame, pop_frames, process_block, main_output_gate_open};
+use crate::audio::drift::DriftReader;
+use crate::audio::sample::SampleFormat;
+use crate::audio::mixer::{LegInfo, MixerState, StereoFrame, mirror_frames, read_frames, process_block, main_output_gate_open};
 
 /// The ASIO SDK only ever allows one loaded driver per process (loading a
 /// second driver tears down the first via `removeCurrentDriver()`, which
@@ -39,6 +41,16 @@ static ASIO_LIFECYCLE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// on inside the driver callback; `AudioManager::get_status` (polled by the
 /// UI) restarts the stream. One flag suffices: ASIO loads one driver at a time.
 static RESET_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Incremented by every buffer callback. A running stream whose count stops
+/// advancing has lost its device (ASIO has no error callback for that) —
+/// see `AudioManager::housekeeping`. One counter suffices: one driver at a time.
+static HEARTBEAT: AtomicU64 = AtomicU64::new(0);
+
+/// Buffer callbacks served so far, across every stream this process ran.
+pub fn heartbeat() -> u64 {
+    HEARTBEAT.load(Ordering::Relaxed)
+}
 
 fn on_driver_event(event: asio_sys::AsioDriverEvent) -> bool {
     use asio_sys::{AsioDriverEvent, AsioMessageSelectors};
@@ -104,60 +116,17 @@ pub fn list_asio_devices() -> Vec<AsioDeviceInfo> {
     out
 }
 
-/// Converts a mixer sample in `[-1.0, 1.0]` to a 32-bit signed integer
-/// sample in ASIO's `ASIOSTInt32LSB` format.
-///
-/// NOTE (scope): this hardcodes the `ASIOSTInt32LSB` conversion. It is one
-/// of the two natively-supported formats — see [`AsioSampleFormat`] and
-/// [`resolve_asio_sample_format`] for the other (`ASIOSTFloat32LSB`, which
-/// needs no conversion at all). Broader format support (e.g. `Int16LSB`,
-/// `Int24LSB`) stays out of scope. Matches the existing `f32_to_i16` clamp
-/// pattern in `manager.rs`.
-fn f32_to_asio_i32(v: f32) -> i32 {
-    // Scales in `f64`, not `f32`: `i32::MAX` (2147483647) is not exactly
-    // representable in `f32` (24-bit mantissa vs. 31 bits needed), so it
-    // rounds up to 2147483648.0 there. That's harmless at `+1.0` (the
-    // saturating float->int cast clamps back down to `i32::MAX`), but at
-    // `-1.0` it produces the exact, in-range value `i32::MIN` instead of
-    // the intended symmetric `i32::MIN + 1` (matching the existing
-    // `f32_to_i16` clamp-symmetry pattern, where `i16::MAX` fits `f32`
-    // exactly and this rounding issue doesn't arise). `f64` has enough
-    // mantissa bits (52) to hold `i32::MAX` exactly, avoiding it here.
-    (v.clamp(-1.0, 1.0) as f64 * i32::MAX as f64) as i32
-}
-
-/// Inverse of [`f32_to_asio_i32`]. See its doc comment for the sample-type
-/// assumption.
-///
-/// Unlike `f32_to_asio_i32`, this direction doesn't need the `f64`
-/// workaround: there's no clamp/saturation step, and dividing by the same
-/// (rounded) `i32::MAX as f32` value used for the boundary case cancels
-/// out exactly at `i32::MAX`/`i32::MIN`, so both ends of the range still
-/// round-trip to `1.0`/`-1.0` within float epsilon.
-fn asio_i32_to_f32(v: i32) -> f32 {
-    v as f32 / i32::MAX as f32
-}
-
-/// The two ASIO sample formats this module knows how to read/write.
-/// Resolved once per stream at setup time (see [`resolve_asio_sample_format`])
-/// and stored for the lifetime of the callback — never re-queried from the
+/// Maps a driver-reported ASIO sample type to a format this module can
+/// read/write, or `None` for anything else (big-endian, 64-bit float, the
+/// right-aligned `Int32LSB16/18/20/24` variants). Resolved once per stream at
+/// setup and stored for the callback's lifetime — never re-queried from the
 /// driver on the real-time path.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AsioSampleFormat {
-    /// `ASIOSTInt32LSB` — needs [`f32_to_asio_i32`]/[`asio_i32_to_f32`].
-    Int32Lsb,
-    /// `ASIOSTFloat32LSB` — the buffer already holds native-endian `f32`
-    /// values directly; no conversion needed.
-    Float32Lsb,
-}
-
-/// Maps a driver-reported ASIO sample type to one of the two currently
-/// supported formats, or `None` for anything else (e.g. `ASIOSTInt16LSB`/
-/// `ASIOSTInt24LSB`) — broader format support stays explicitly out of scope.
-fn resolve_asio_sample_format(sample_type: &AsioSampleType) -> Option<AsioSampleFormat> {
+fn resolve_asio_sample_format(sample_type: &AsioSampleType) -> Option<SampleFormat> {
     match sample_type {
-        AsioSampleType::ASIOSTInt32LSB => Some(AsioSampleFormat::Int32Lsb),
-        AsioSampleType::ASIOSTFloat32LSB => Some(AsioSampleFormat::Float32Lsb),
+        AsioSampleType::ASIOSTInt32LSB => Some(SampleFormat::I32),
+        AsioSampleType::ASIOSTFloat32LSB => Some(SampleFormat::F32),
+        AsioSampleType::ASIOSTInt24LSB => Some(SampleFormat::I24),
+        AsioSampleType::ASIOSTInt16LSB => Some(SampleFormat::I16),
         _ => None,
     }
 }
@@ -166,15 +135,12 @@ fn resolve_asio_sample_format(sample_type: &AsioSampleType) -> Option<AsioSample
 /// `format` — resolved once at stream setup, not re-queried here.
 ///
 /// # Safety
-/// `ptr` must point to a valid buffer of at least `frame + 1` samples of the
-/// width implied by `format` (4 bytes either way, for both currently
-/// supported formats).
+/// `ptr` must point to a valid buffer of at least `frame + 1` samples of
+/// `format.bytes()` bytes each.
 #[inline]
-unsafe fn read_asio_sample(ptr: *const c_void, frame: usize, format: AsioSampleFormat) -> f32 {
-    match format {
-        AsioSampleFormat::Int32Lsb => asio_i32_to_f32(unsafe { *(ptr as *const i32).add(frame) }),
-        AsioSampleFormat::Float32Lsb => unsafe { *(ptr as *const f32).add(frame) },
-    }
+unsafe fn read_asio_sample(ptr: *const c_void, frame: usize, format: SampleFormat) -> f32 {
+    let bytes = format.bytes();
+    format.decode(unsafe { std::slice::from_raw_parts((ptr as *const u8).add(frame * bytes), bytes) })
 }
 
 /// Inverse of [`read_asio_sample`]: encodes `value` into a raw ASIO buffer
@@ -182,17 +148,62 @@ unsafe fn read_asio_sample(ptr: *const c_void, frame: usize, format: AsioSampleF
 ///
 /// # Safety
 /// `ptr` must point to a valid, exclusively-owned buffer of at least
-/// `frame + 1` samples of the width implied by `format`.
+/// `frame + 1` samples of `format.bytes()` bytes each.
 #[inline]
-unsafe fn write_asio_sample(ptr: *mut c_void, frame: usize, format: AsioSampleFormat, value: f32) {
-    match format {
-        AsioSampleFormat::Int32Lsb => unsafe {
-            *(ptr as *mut i32).add(frame) = f32_to_asio_i32(value);
-        },
-        AsioSampleFormat::Float32Lsb => unsafe {
-            *(ptr as *mut f32).add(frame) = value;
-        },
+unsafe fn write_asio_sample(ptr: *mut c_void, frame: usize, format: SampleFormat, value: f32) {
+    let bytes = format.bytes();
+    format.encode(value, unsafe { std::slice::from_raw_parts_mut((ptr as *mut u8).add(frame * bytes), bytes) });
+}
+
+/// Silences every channel of an output stream. ASIO buffers are not
+/// guaranteed to start zeroed, and the callback only ever writes the selected
+/// pair. All-zero bytes are silence in every [`SampleFormat`].
+///
+/// # Safety
+/// Each non-null buffer half must hold `buffer_size` samples of `format`, and
+/// nothing else may be accessing them (call before `driver.start()`).
+unsafe fn zero_asio_outputs(stream: &asio_sys::AsioStream, buffer_size: usize, format: SampleFormat) {
+    for info in stream.buffer_infos.iter() {
+        // Copy the field out by value: `AsioBufferInfo` is
+        // `#[repr(C, packed(4))]`, so `&info.buffers` would be an unaligned
+        // reference (E0793).
+        let buffers = info.buffers;
+        for half in buffers {
+            if !half.is_null() {
+                unsafe { std::ptr::write_bytes(half as *mut u8, 0, buffer_size * format.bytes()) };
+            }
+        }
     }
+}
+
+/// Writes one processed block to the selected output pair (silence with the
+/// gate closed). When both sides map to the same channel — a mono device —
+/// that channel gets the L/R average instead of R overwriting L.
+///
+/// # Safety
+/// Both pointers must be valid, exclusively-owned buffers of at least
+/// `left.len()` samples of `format`.
+unsafe fn write_asio_pair(out_l: *mut c_void, out_r: *mut c_void, format: SampleFormat, left: &[f32], right: &[f32], gate_open: bool) {
+    let mono = out_l == out_r;
+    for (frame, (&l, &r)) in left.iter().zip(right).enumerate() {
+        let (l, r) = if gate_open { (l, r) } else { (0.0, 0.0) };
+        unsafe {
+            if mono {
+                write_asio_sample(out_l, frame, format, (l + r) * 0.5);
+            } else {
+                write_asio_sample(out_l, frame, format, l);
+                write_asio_sample(out_r, frame, format, r);
+            }
+        }
+    }
+}
+
+/// One direction's delay: what the driver reports (`ASIOGetLatencies`, which
+/// already includes the buffer), never less than the buffer itself; just the
+/// buffer when the driver does not answer.
+fn asio_leg_info(buffer_frames: usize, reported: Option<i32>) -> LegInfo {
+    let buffer_frames = buffer_frames as u32;
+    LegInfo { buffer_frames, latency_frames: buffer_frames.max(reported.unwrap_or(0).max(0) as u32) }
 }
 
 /// Rate the driver ends up running at: `requested` if it already runs there
@@ -357,6 +368,9 @@ pub struct AsioDuplexStream {
     driver: Driver,
     callback_id: asio_sys::BufferCallbackId,
     event_callback_id: asio_sys::DriverEventCallbackId,
+    /// Actual buffer and latency of each direction this stream runs.
+    pub input: Option<LegInfo>,
+    pub output: Option<LegInfo>,
 }
 
 /// Starts a full-duplex ASIO stream on a single driver: reads the input
@@ -379,11 +393,10 @@ pub struct AsioDuplexStream {
 /// case `manager.rs` actually uses instead.
 ///
 /// Sample-type note: this function REFUSES to start (returns `Err`) unless
-/// the driver's native format is `ASIOSTInt32LSB` or `ASIOSTFloat32LSB` (see
-/// [`AsioSampleFormat`]/[`resolve_asio_sample_format`]) — the fixed-width
-/// pointer arithmetic in the callback below would silently read/write out
-/// of bounds against a driver using a different sample width (e.g. 2-byte
-/// `ASIOSTInt16LSB` or 3-byte `ASIOSTInt24LSB`). The format actually in use
+/// the driver's native format is one [`resolve_asio_sample_format`] knows
+/// (16/24/32-bit integer or 32-bit float, little-endian) — the pointer
+/// arithmetic in the callback below would read/write out of bounds against
+/// a sample width it does not know. The format actually in use
 /// is resolved once here, at setup, and stored for the callback's lifetime
 /// — never re-queried from the driver per callback invocation.
 pub fn start_duplex(
@@ -461,10 +474,9 @@ pub fn start_duplex(
         .output
         .ok_or_else(|| anyhow::anyhow!("ASIO driver returned no output stream"))?;
 
-    // Refuse to start against a driver reporting a sample format other than
-    // the two this module knows how to read/write: a narrower format (e.g.
-    // 2-byte ASIOSTInt16LSB) would make every fixed-width pointer access
-    // below read/write past the end of its real per-sample width. Resolved
+    // Refuse to start against a driver reporting a sample format this
+    // module cannot read/write: a width it does not know would make every
+    // pointer access below land in the wrong place. Resolved
     // ONCE here, at setup — the callback below branches on the stored
     // `input_format`/`output_format` rather than re-querying the driver.
     let input_type = driver
@@ -480,49 +492,26 @@ pub fn start_duplex(
         return Err(anyhow::anyhow!(
             "ASIO driver '{driver_name}' reports unsupported sample format \
              (input: {input_type:?}, output: {output_type:?}); only \
-             ASIOSTInt32LSB and ASIOSTFloat32LSB are currently supported"
+             ASIOSTInt16LSB, Int24LSB, Int32LSB and Float32LSB are supported"
         ));
     };
 
     // Both streams were allocated together by the same `ASIOCreateBuffers`
     // call above, so they share one buffer size.
     let buffer_size = output_stream.buffer_size.max(0) as usize;
+    let latencies = driver.latencies().ok();
+    let input = Some(asio_leg_info(buffer_size, latencies.as_ref().map(|l| l.input)));
+    let output = Some(asio_leg_info(buffer_size, latencies.as_ref().map(|l| l.output)));
     let (in_l, in_r) = (in_chans.start, in_chans.end - 1);
     let (out_l, out_r) = (out_chans.start, out_chans.end - 1);
 
-    // Zero every output channel — including the selected pair, not only
-    // the unused ones — before starting. ASIO buffers are not guaranteed
-    // to start zeroed, some drivers begin outputting before the first
-    // `bufferSwitch` callback has a chance to fill anything, and the
-    // callback below only ever writes `buffer_infos[out_l]`/`[out_r]`
-    // (leaving every other channel permanently unfilled). Either way,
-    // whatever memory `ASIOCreateBuffers` handed back could otherwise play
-    // out as full-scale noise. This runs once here at setup time, before
-    // `driver.start()` — doing a plain loop like this from inside the
-    // callback itself would not be fine (real-time thread), but here it's
-    // a one-time setup cost.
-    for info in output_stream.buffer_infos.iter() {
-        // Copy the field out by value first: `AsioBufferInfo` is
-        // `#[repr(C, packed(4))]`, so `&info.buffers` (which `.iter()`
-        // would need) is an unaligned reference and rejected outright
-        // (E0793) — a plain value copy sidesteps that.
-        let buffers = info.buffers;
-        for half in buffers {
-            if half.is_null() {
-                continue;
-            }
-            // SAFETY: `half` was allocated by the `ASIOCreateBuffers` call
-            // above for exactly `buffer_size` samples of either supported
-            // format (guarded by the format check above) — both are 4 bytes
-            // wide, and a zero bit pattern represents `0` in `i32` and `0.0`
-            // in `f32` identically, so this zeroing loop is format-agnostic.
-            // This runs once during setup, before `driver.start()`, so there
-            // is no concurrent callback access to race with.
-            unsafe {
-                std::ptr::write_bytes(half as *mut i32, 0, buffer_size);
-            }
-        }
-    }
+    // Zero every output channel — including the selected pair — before
+    // starting: some drivers begin outputting before the first
+    // `bufferSwitch` has filled anything, and whatever memory
+    // `ASIOCreateBuffers` handed back would play as full-scale noise.
+    // SAFETY: allocated above for `buffer_size` samples of `output_format`;
+    // the driver is not started yet, so no callback touches them.
+    unsafe { zero_asio_outputs(&output_stream, buffer_size, output_format) };
 
     let sample_rate = driver.sample_rate().unwrap_or_else(|e| {
         log::warn!("ASIO sample_rate() query failed for '{driver_name}', defaulting to 48kHz: {e}");
@@ -542,6 +531,7 @@ pub fn start_duplex(
         // fails `Driver::add_callback`'s `F: Send` bound.
         let input_stream = &input_stream;
         let output_stream = &output_stream;
+        HEARTBEAT.fetch_add(1, Ordering::Relaxed);
 
         mmcss_once.call_once(|| {
             crate::audio::mmcss::boost_current_thread_to_pro_audio();
@@ -578,27 +568,14 @@ pub fn start_duplex(
         let gate_open = main_output_gate_open(output_is_asio, result.is_muted, result.is_loopback);
 
         if result.mirror_to_virtual {
-            if let Some(ref mut vp) = virt_producer {
-                for frame in 0..left_buf.len() {
-                    let _ = vp.try_push([left_buf[frame], right_buf[frame]]);
-                }
-            }
+            mirror_frames(&mut virt_producer, &left_buf, &right_buf, &mixer);
         }
 
         // SAFETY: same buffer-ownership/index reasoning as the input read
         // above, but writing; ASIO guarantees exclusive access to buffer
         // half `idx` for the duration of this callback.
-        for (frame, sample) in left_buf.iter().enumerate() {
-            let value = if gate_open { *sample } else { 0.0 };
-            unsafe {
-                write_asio_sample(out_l_ptr, frame, output_format, value);
-            }
-        }
-        for (frame, sample) in right_buf.iter().enumerate() {
-            let value = if gate_open { *sample } else { 0.0 };
-            unsafe {
-                write_asio_sample(out_r_ptr, frame, output_format, value);
-            }
+        unsafe {
+            write_asio_pair(out_l_ptr, out_r_ptr, output_format, &left_buf, &right_buf, gate_open);
         }
     });
 
@@ -612,7 +589,7 @@ pub fn start_duplex(
         driver.remove_event_callback(event_callback_id);
         return Err(anyhow::anyhow!("Failed to start ASIO driver: {e}"));
     }
-    Ok(AsioDuplexStream { driver, callback_id, event_callback_id })
+    Ok(AsioDuplexStream { driver, callback_id, event_callback_id, input, output })
 }
 
 /// Starts ASIO input capture only (no output side registered) — used for
@@ -632,6 +609,7 @@ pub fn start_input_only(
     buffer_size_hint: Option<i32>,
     sample_rate: f64,
     mut producer: HeapProd<StereoFrame>,
+    overruns: Arc<AtomicU64>,
 ) -> anyhow::Result<AsioDuplexStream> {
     // See `ASIO_LIFECYCLE_LOCK`'s doc comment — held for this whole setup path.
     let _lifecycle_guard = ASIO_LIFECYCLE_LOCK
@@ -670,12 +648,13 @@ pub fn start_input_only(
     let Some(input_format) = resolve_asio_sample_format(&input_type) else {
         return Err(anyhow::anyhow!(
             "ASIO driver '{driver_name}' reports unsupported input sample format \
-             ({input_type:?}); only ASIOSTInt32LSB and ASIOSTFloat32LSB are currently \
-             supported"
+             ({input_type:?}); only ASIOSTInt16LSB, Int24LSB, Int32LSB and \
+             Float32LSB are supported"
         ));
     };
 
     let buffer_size = input_stream.buffer_size.max(0) as usize;
+    let input = Some(asio_leg_info(buffer_size, driver.latencies().ok().map(|l| l.input)));
     let (in_l, in_r) = (chans.start, chans.end - 1);
     let mmcss_once = Once::new();
 
@@ -683,6 +662,7 @@ pub fn start_input_only(
         // Force whole-`AsioStream` capture — see `start_duplex`'s identical
         // comment on why a bare `Vec<AsioBufferInfo>` field capture isn't `Send`.
         let input_stream = &input_stream;
+        HEARTBEAT.fetch_add(1, Ordering::Relaxed);
 
         mmcss_once.call_once(|| {
             crate::audio::mmcss::boost_current_thread_to_pro_audio();
@@ -694,12 +674,13 @@ pub fn start_input_only(
 
         // SAFETY: same buffer-ownership/index reasoning as `start_duplex`'s
         // identical input-read loop.
-        for frame in 0..buffer_size {
-            let l = unsafe { read_asio_sample(in_l_ptr, frame, input_format) };
-            let r = unsafe { read_asio_sample(in_r_ptr, frame, input_format) };
-            // Non-blocking: drop the frame rather than blocking the
-            // real-time thread if the ring buffer is full.
-            let _ = producer.try_push([l, r]);
+        // One ring update per block. Non-blocking: frames that don't fit
+        // are dropped (and counted) rather than blocking the real-time thread.
+        let pushed = producer.push_iter((0..buffer_size).map(|frame| unsafe {
+            [read_asio_sample(in_l_ptr, frame, input_format), read_asio_sample(in_r_ptr, frame, input_format)]
+        }));
+        if pushed < buffer_size {
+            overruns.fetch_add((buffer_size - pushed) as u64, Ordering::Relaxed);
         }
     });
 
@@ -710,7 +691,7 @@ pub fn start_input_only(
         driver.remove_event_callback(event_callback_id);
         return Err(anyhow::anyhow!("Failed to start ASIO driver: {e}"));
     }
-    Ok(AsioDuplexStream { driver, callback_id, event_callback_id })
+    Ok(AsioDuplexStream { driver, callback_id, event_callback_id, input, output: None })
 }
 
 /// Starts ASIO output only (no input side registered) — used for the
@@ -765,42 +746,32 @@ pub fn start_output_only(
     let Some(output_format) = resolve_asio_sample_format(&output_type) else {
         return Err(anyhow::anyhow!(
             "ASIO driver '{driver_name}' reports unsupported output sample format \
-             ({output_type:?}); only ASIOSTInt32LSB and ASIOSTFloat32LSB are currently \
-             supported"
+             ({output_type:?}); only ASIOSTInt16LSB, Int24LSB, Int32LSB and \
+             Float32LSB are supported"
         ));
     };
 
     let buffer_size = output_stream.buffer_size.max(0) as usize;
+    let output = Some(asio_leg_info(buffer_size, driver.latencies().ok().map(|l| l.output)));
     let (out_l, out_r) = (chans.start, chans.end - 1);
 
-    // Zero every output channel before starting — see `start_duplex`'s
-    // identical comment for why.
-    for info in output_stream.buffer_infos.iter() {
-        let buffers = info.buffers;
-        for half in buffers {
-            if half.is_null() {
-                continue;
-            }
-            // SAFETY: see `start_duplex`'s identical zeroing loop.
-            unsafe {
-                std::ptr::write_bytes(half as *mut i32, 0, buffer_size);
-            }
-        }
-    }
+    // SAFETY: see `start_duplex`'s identical call.
+    unsafe { zero_asio_outputs(&output_stream, buffer_size, output_format) };
 
     let sample_rate = driver.sample_rate().unwrap_or_else(|e| {
         log::warn!("ASIO sample_rate() query failed for '{driver_name}', defaulting to 48kHz: {e}");
         48_000.0
     });
     let mmcss_once = Once::new();
-    // 1 s window; 2 ms of jitter headroom.
-    let mut trimmer = BacklogTrimmer::new(sample_rate as usize, sample_rate as usize / 500);
+    // The ring's producer runs on another device's clock.
+    let mut reader = DriftReader::new(sample_rate as usize);
     let mut left_buf = vec![0.0f32; buffer_size];
     let mut right_buf = vec![0.0f32; buffer_size];
     let output_is_asio = mixer.output_is_asio;
 
     let callback_id = driver.add_callback(move |info: &CallbackInfo| {
         let output_stream = &output_stream;
+        HEARTBEAT.fetch_add(1, Ordering::Relaxed);
 
         mmcss_once.call_once(|| {
             crate::audio::mmcss::boost_current_thread_to_pro_audio();
@@ -810,39 +781,21 @@ pub fn start_output_only(
         let out_l_ptr = output_stream.buffer_infos[out_l].buffers[idx];
         let out_r_ptr = output_stream.buffer_infos[out_r].buffers[idx];
 
-        // A `try_pop()` miss here means the upstream producer (WASAPI
-        // capture, or whatever feeds this ring buffer) hasn't kept up —
-        // count it as an underrun rather than silently playing 0.0.
-        trimmer.before_pop(&mut consumer, buffer_size);
-        let underruns = pop_frames(&mut consumer, &mut left_buf, &mut right_buf);
-        if underruns > 0 {
-            mixer.underrun_count.fetch_add(underruns, Ordering::Relaxed);
-        }
+        // Frames the upstream producer (WASAPI capture) hasn't delivered
+        // are silence, counted as underruns.
+        read_frames(&mut reader, &mut consumer, &mut left_buf, &mut right_buf, &mixer);
 
         let result = process_block(&mut left_buf, &mut right_buf, &mixer, sample_rate);
         let gate_open = main_output_gate_open(output_is_asio, result.is_muted, result.is_loopback);
 
         if result.mirror_to_virtual {
-            if let Some(ref mut vp) = virt_producer {
-                for frame in 0..left_buf.len() {
-                    let _ = vp.try_push([left_buf[frame], right_buf[frame]]);
-                }
-            }
+            mirror_frames(&mut virt_producer, &left_buf, &right_buf, &mixer);
         }
 
         // SAFETY: same buffer-ownership/index reasoning as `start_duplex`'s
         // identical output-write loop.
-        for (frame, sample) in left_buf.iter().enumerate() {
-            let value = if gate_open { *sample } else { 0.0 };
-            unsafe {
-                write_asio_sample(out_l_ptr, frame, output_format, value);
-            }
-        }
-        for (frame, sample) in right_buf.iter().enumerate() {
-            let value = if gate_open { *sample } else { 0.0 };
-            unsafe {
-                write_asio_sample(out_r_ptr, frame, output_format, value);
-            }
+        unsafe {
+            write_asio_pair(out_l_ptr, out_r_ptr, output_format, &left_buf, &right_buf, gate_open);
         }
     });
 
@@ -853,7 +806,7 @@ pub fn start_output_only(
         driver.remove_event_callback(event_callback_id);
         return Err(anyhow::anyhow!("Failed to start ASIO driver: {e}"));
     }
-    Ok(AsioDuplexStream { driver, callback_id, event_callback_id })
+    Ok(AsioDuplexStream { driver, callback_id, event_callback_id, input: None, output })
 }
 
 /// Stops the stream and releases its ASIO buffers. Errors from the
@@ -929,24 +882,6 @@ mod reset_tests {
 }
 
 #[cfg(test)]
-mod duplex_tests {
-    use super::*;
-
-    #[test]
-    fn f32_to_asio_int32_lsb_round_trips_at_boundaries() {
-        assert_eq!(f32_to_asio_i32(1.0), i32::MAX);
-        assert_eq!(f32_to_asio_i32(-1.0), i32::MIN + 1); // clamp symmetry, matches existing f32_to_i16 pattern
-        assert_eq!(f32_to_asio_i32(0.0), 0);
-    }
-
-    #[test]
-    fn asio_int32_lsb_to_f32_round_trips_at_boundaries() {
-        let back = asio_i32_to_f32(i32::MAX);
-        assert!((back - 1.0).abs() < 0.0001);
-    }
-}
-
-#[cfg(test)]
 mod format_tests {
     use super::*;
 
@@ -958,12 +893,47 @@ mod format_tests {
     }
 
     #[test]
-    fn resolves_only_int32_and_float32_lsb() {
-        assert_eq!(resolve_asio_sample_format(&AsioSampleType::ASIOSTInt32LSB), Some(AsioSampleFormat::Int32Lsb));
-        assert_eq!(resolve_asio_sample_format(&AsioSampleType::ASIOSTFloat32LSB), Some(AsioSampleFormat::Float32Lsb));
-        // Broader format support stays explicitly out of scope.
-        assert_eq!(resolve_asio_sample_format(&AsioSampleType::ASIOSTInt16LSB), None);
-        assert_eq!(resolve_asio_sample_format(&AsioSampleType::ASIOSTInt24LSB), None);
+    fn resolves_the_little_endian_16_24_32_bit_and_float_formats() {
+        assert_eq!(resolve_asio_sample_format(&AsioSampleType::ASIOSTInt32LSB), Some(SampleFormat::I32));
+        assert_eq!(resolve_asio_sample_format(&AsioSampleType::ASIOSTFloat32LSB), Some(SampleFormat::F32));
+        assert_eq!(resolve_asio_sample_format(&AsioSampleType::ASIOSTInt16LSB), Some(SampleFormat::I16));
+        assert_eq!(resolve_asio_sample_format(&AsioSampleType::ASIOSTInt24LSB), Some(SampleFormat::I24));
+        assert_eq!(resolve_asio_sample_format(&AsioSampleType::ASIOSTInt32MSB), None, "big-endian is not handled");
+        assert_eq!(resolve_asio_sample_format(&AsioSampleType::ASIOSTInt32LSB24), None, "right-aligned 24-in-32 neither");
+    }
+
+    #[test]
+    fn packed_24_and_16_bit_samples_land_at_their_own_width() {
+        // Frame 1 of a 3-byte format starts at byte 3, of a 2-byte one at 2.
+        let mut b24 = [0xAAu8; 9];
+        unsafe { write_asio_sample(b24.as_mut_ptr() as *mut c_void, 1, SampleFormat::I24, -1.0) };
+        assert_eq!(b24, [0xAA, 0xAA, 0xAA, 0x01, 0x00, 0x80, 0xAA, 0xAA, 0xAA], "neighbours untouched");
+        assert_eq!(unsafe { read_asio_sample(b24.as_ptr() as *const c_void, 1, SampleFormat::I24) }, -8_388_607.0 / 8_388_608.0);
+        let mut b16 = [0i16; 3];
+        unsafe { write_asio_sample(b16.as_mut_ptr() as *mut c_void, 2, SampleFormat::I16, 0.5) };
+        assert_eq!(b16, [0, 0, 16_384]);
+        assert_eq!(unsafe { read_asio_sample(b16.as_ptr() as *const c_void, 2, SampleFormat::I16) }, 0.5);
+    }
+
+    #[test]
+    fn a_mono_output_gets_the_average_and_a_pair_stays_separate() {
+        let (l, r) = ([0.5f32, 1.0], [-0.5f32, 0.0]);
+        let (mut a, mut b) = ([9.0f32; 2], [9.0f32; 2]);
+        let (pa, pb) = (a.as_mut_ptr() as *mut c_void, b.as_mut_ptr() as *mut c_void);
+        unsafe { write_asio_pair(pa, pb, SampleFormat::F32, &l, &r, true) };
+        assert_eq!((a, b), (l, r));
+        unsafe { write_asio_pair(pa, pa, SampleFormat::F32, &l, &r, true) };
+        assert_eq!(a, [0.0, 0.5], "same channel for both sides: L/R average, not R alone");
+        unsafe { write_asio_pair(pa, pb, SampleFormat::F32, &l, &r, false) };
+        assert_eq!((a, b), ([0.0; 2], [0.0; 2]), "gate closed");
+    }
+
+    #[test]
+    fn leg_latency_prefers_the_driver_report_but_never_below_the_buffer() {
+        assert_eq!(asio_leg_info(256, None), LegInfo { buffer_frames: 256, latency_frames: 256 });
+        assert_eq!(asio_leg_info(256, Some(300)), LegInfo { buffer_frames: 256, latency_frames: 300 });
+        assert_eq!(asio_leg_info(256, Some(0)), LegInfo { buffer_frames: 256, latency_frames: 256 });
+        assert_eq!(asio_leg_info(256, Some(-1)), LegInfo { buffer_frames: 256, latency_frames: 256 });
     }
 
     #[test]
@@ -971,8 +941,8 @@ mod format_tests {
         let mut buf = [0.0f32; 4];
         let ptr = buf.as_mut_ptr() as *mut c_void;
         unsafe {
-            write_asio_sample(ptr, 2, AsioSampleFormat::Float32Lsb, 0.25);
-            assert_eq!(read_asio_sample(ptr as *const c_void, 2, AsioSampleFormat::Float32Lsb), 0.25);
+            write_asio_sample(ptr, 2, SampleFormat::F32, 0.25);
+            assert_eq!(read_asio_sample(ptr as *const c_void, 2, SampleFormat::F32), 0.25);
         }
         // Confirms it's a direct f32 write (no int conversion happened).
         assert_eq!(buf[2], 0.25);
@@ -983,11 +953,11 @@ mod format_tests {
         let mut buf = [0i32; 4];
         let ptr = buf.as_mut_ptr() as *mut c_void;
         unsafe {
-            write_asio_sample(ptr, 1, AsioSampleFormat::Int32Lsb, 1.0);
+            write_asio_sample(ptr, 1, SampleFormat::I32, 1.0);
             assert_eq!(buf[1], i32::MAX);
             assert_eq!(
-                read_asio_sample(ptr as *const c_void, 1, AsioSampleFormat::Int32Lsb),
-                asio_i32_to_f32(i32::MAX)
+                read_asio_sample(ptr as *const c_void, 1, SampleFormat::I32),
+                crate::audio::sample::i32_to_f32(i32::MAX)
             );
         }
     }

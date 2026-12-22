@@ -34,10 +34,20 @@ impl Default for VUChannel {
 }
 
 /// VU Meter state for stereo audio
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VUData {
     pub left: VUChannel,
     pub right: VUChannel,
+    /// Output loudness over the last 400 ms / 3 s, in LUFS (see `loudness`).
+    pub momentary_lufs: f32,
+    pub short_term_lufs: f32,
+}
+
+impl Default for VUData {
+    fn default() -> Self {
+        let floor = crate::audio::loudness::LUFS_FLOOR;
+        Self { left: VUChannel::default(), right: VUChannel::default(), momentary_lufs: floor, short_term_lufs: floor }
+    }
 }
 
 /// Lock-free VU meter — safe to call from the realtime audio callback.
@@ -60,6 +70,9 @@ pub struct VUMeter {
     created_at:       Instant,
     hold_duration_ns: i64, // nanos
     decay_rate:       f32,
+    /// LUFS of the same signal; fed by `mixer::process_block`, which knows
+    /// the sample rate.
+    pub loudness: crate::audio::loudness::LoudnessMeter,
 }
 
 impl VUMeter {
@@ -76,6 +89,7 @@ impl VUMeter {
             created_at:     Instant::now(),
             hold_duration_ns: Duration::from_secs(3).as_nanos() as i64,
             decay_rate:     0.95,
+            loudness:       crate::audio::loudness::LoudnessMeter::new(),
         }
     }
 
@@ -130,7 +144,10 @@ impl VUMeter {
 
     /// Called from the UI thread — snapshot of current values, never blocks audio.
     pub fn get_data(&self) -> VUData {
+        let (momentary_lufs, short_term_lufs) = self.loudness.get();
         VUData {
+            momentary_lufs,
+            short_term_lufs,
             left: VUChannel {
                 peak:      load_f32(&self.left_peak),
                 peak_hold: load_f32(&self.left_hold_val),

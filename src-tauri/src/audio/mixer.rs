@@ -7,23 +7,51 @@ use crate::audio::vu_meter::VUMeter;
 /// used to leave the channels swapped until the next split).
 pub type StereoFrame = [f32; 2];
 
-/// Drains up to `left.len()` frames from `cons` into `left`/`right`; missing
-/// frames become silence. Returns how many frames were missing (underruns).
-pub fn pop_frames(cons: &mut ringbuf::HeapCons<StereoFrame>, left: &mut [f32], right: &mut [f32]) -> u64 {
-    use ringbuf::traits::Consumer;
-    let mut underruns = 0;
-    for (l, r) in left.iter_mut().zip(right.iter_mut()) {
-        let [fl, fr] = cons.try_pop().unwrap_or_else(|| {
-            underruns += 1;
-            [0.0, 0.0]
-        });
-        *l = fl;
-        *r = fr;
-    }
-    underruns
+/// What a started leg actually got from its device, in frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LegInfo {
+    /// Block the device runs at (ASIO buffer, WASAPI endpoint buffer/period).
+    pub buffer_frames: u32,
+    /// Delay this leg adds: its buffering plus what the device reports.
+    pub latency_frames: u32,
 }
 
-pub use relight_addon_api::rt::BacklogTrimmer;
+/// Pushes `left`/`right` as frames with one ring update. Returns how many
+/// frames did not fit (overruns).
+pub fn push_frames(prod: &mut ringbuf::HeapProd<StereoFrame>, left: &[f32], right: &[f32]) -> u64 {
+    use ringbuf::traits::Producer;
+    let n = left.len().min(right.len());
+    (n - prod.push_iter(left.iter().zip(right).map(|(&l, &r)| [l, r]))) as u64
+}
+
+/// Fills `left`/`right` from the bridge ring through the drift reader and
+/// records what went missing in `state`'s counters.
+pub fn read_frames(
+    reader: &mut crate::audio::drift::DriftReader,
+    cons: &mut ringbuf::HeapCons<StereoFrame>,
+    left: &mut [f32],
+    right: &mut [f32],
+    state: &MixerState,
+) {
+    let stats = reader.read(cons, left, right);
+    if stats.underruns > 0 {
+        state.underrun_count.fetch_add(stats.underruns, Ordering::Relaxed);
+    }
+    if stats.trimmed > 0 {
+        state.trimmed_frames.fetch_add(stats.trimmed, Ordering::Relaxed);
+    }
+}
+
+/// Mirrors a processed block to the virtual-output ring, if there is one.
+/// Frames that do not fit count as overruns while that ring still has a reader.
+pub fn mirror_frames(virt: &mut Option<ringbuf::HeapProd<StereoFrame>>, left: &[f32], right: &[f32], state: &MixerState) {
+    use ringbuf::traits::Observer;
+    let Some(prod) = virt else { return };
+    let dropped = push_frames(prod, left, right);
+    if dropped > 0 && prod.read_is_held() {
+        state.overrun_count.fetch_add(dropped, Ordering::Relaxed);
+    }
+}
 
 /// Sets FTZ|DAZ in MXCSR for its lifetime and restores the caller's value
 /// on drop (JUCE's `ScopedNoDenormals`). Denormals reaching an IIR/reverb
@@ -73,11 +101,14 @@ pub struct MixerState {
     pub loopback_enabled: Arc<std::sync::atomic::AtomicBool>,
     pub dsp_load_u32: Arc<std::sync::atomic::AtomicU32>,
     pub output_is_asio: bool,
-    /// Cumulative count of ring-buffer drain misses (`try_pop()` returning
-    /// `None`) in the real-time consumer loops that feed this mixer stage's
-    /// output (see `backend::asio::start_output_only` and
-    /// `backend::wasapi::start_render`) — surfaced via `AudioStatus::underrun_count`.
+    /// Frames the bridge ring could not supply to this mixer stage's output
+    /// (played as silence) — surfaced via `AudioStatus::underrun_count`.
     pub underrun_count: Arc<std::sync::atomic::AtomicU64>,
+    /// Frames this stage could not push to the virtual-output ring (full).
+    pub overrun_count: Arc<std::sync::atomic::AtomicU64>,
+    /// Frames dropped from the bridge ring to cut a backlog too large to
+    /// resample away (see `drift`).
+    pub trimmed_frames: Arc<std::sync::atomic::AtomicU64>,
     /// Set by an output thread whose device failed (see `AudioManager::get_status`).
     pub stream_failed: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -123,6 +154,7 @@ pub fn process_block(left: &mut [f32], right: &mut [f32], state: &MixerState, sa
     }
 
     state.vu_meter.update(left, right, t0);
+    state.vu_meter.loudness.update(left, right, sample_rate_hz);
 
     // Read mute and loopback flags once so both output paths (this
     // function's virtual-mirror decision, and the caller's main-output
@@ -158,25 +190,47 @@ mod tests {
             dsp_load_u32: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
             output_is_asio,
             underrun_count: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            overrun_count: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            trimmed_frames: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             stream_failed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
     #[test]
-    fn pop_frames_keeps_left_right_paired_and_counts_underruns_per_frame() {
+    fn push_frames_keeps_pairs_and_reports_what_did_not_fit() {
+        use ringbuf::{HeapRb, traits::{Consumer, Split}};
+        let (mut prod, mut cons) = HeapRb::<StereoFrame>::new(3).split();
+        assert_eq!(push_frames(&mut prod, &[0.1, 0.2], &[-0.1, -0.2]), 0);
+        assert_eq!(push_frames(&mut prod, &[0.3, 0.4, 0.5], &[-0.3, -0.4, -0.5]), 2, "one slot left");
+        assert_eq!(cons.pop_iter().collect::<Vec<_>>(), [[0.1, -0.1], [0.2, -0.2], [0.3, -0.3]]);
+    }
+
+    #[test]
+    fn mirror_overruns_count_only_while_the_ring_has_a_reader() {
+        use ringbuf::{HeapRb, traits::Split};
+        let s = state(false);
+        let (prod, cons) = HeapRb::<StereoFrame>::new(2).split();
+        let mut virt = Some(prod);
+        mirror_frames(&mut virt, &[0.0; 5], &[0.0; 5], &s);
+        assert_eq!(s.overrun_count.load(Ordering::Relaxed), 3);
+        drop(cons); // virtual leg failed to start: nobody is listening
+        mirror_frames(&mut virt, &[0.0; 5], &[0.0; 5], &s);
+        assert_eq!(s.overrun_count.load(Ordering::Relaxed), 3);
+        mirror_frames(&mut None, &[0.0; 5], &[0.0; 5], &s);
+    }
+
+    #[test]
+    fn read_frames_counts_underruns_per_frame() {
         use ringbuf::{HeapRb, traits::{Producer, Split}};
+        let s = state(false);
         let (mut prod, mut cons) = HeapRb::<StereoFrame>::new(8).split();
         prod.try_push([0.1, -0.1]).unwrap();
-
-        let (mut l, mut r) = ([9.0f32; 3], [9.0f32; 3]);
-        let underruns = pop_frames(&mut cons, &mut l, &mut r);
-        assert_eq!((l, r), ([0.1, 0.0, 0.0], [-0.1, 0.0, 0.0]));
-        assert_eq!(underruns, 2, "one underrun per missing frame, not per sample");
-
-        prod.try_push([0.2, -0.2]).unwrap();
-        let (mut l, mut r) = ([0.0f32; 1], [0.0f32; 1]);
-        assert_eq!(pop_frames(&mut cons, &mut l, &mut r), 0);
-        assert_eq!((l[0], r[0]), (0.2, -0.2));
+        let mut reader = crate::audio::drift::DriftReader::new(48_000);
+        let (mut l, mut r) = ([9.0f32; 4], [9.0f32; 4]);
+        read_frames(&mut reader, &mut cons, &mut l, &mut r, &s);
+        assert_eq!((l, r), ([0.0, 0.0, 0.1, 0.0], [0.0, 0.0, -0.1, 0.0]));
+        assert_eq!(s.underrun_count.load(Ordering::Relaxed), 3, "one underrun per missing frame, not per sample");
+        assert_eq!(s.trimmed_frames.load(Ordering::Relaxed), 0);
     }
 
     #[test]

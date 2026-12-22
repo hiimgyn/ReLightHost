@@ -1,16 +1,16 @@
 use std::path::{Path, PathBuf};
 use std::fs;
 use std::time::{SystemTime, UNIX_EPOCH};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use rayon::prelude::*;
 use anyhow::Result;
 use crate::plugins::types::{PluginInfo, PluginFormat};
-use std::hash::{Hash, Hasher};
-use std::collections::hash_map::DefaultHasher;
 
 // 4: one entry per sub-plugin. 5: bundle binaries named `<Name>.vst3`
 // resolved (v4 stored the bundle dir) + moduleinfo.json with trailing commas.
-const SCAN_CACHE_VERSION: u32 = 5;
+// 6: one cache entry per plugin file / bundle (was: per scan root), failed
+// probes cached too.
+const SCAN_CACHE_VERSION: u32 = 6;
 
 pub struct PluginScanner {
     scan_paths: Vec<PathBuf>,
@@ -19,22 +19,102 @@ pub struct PluginScanner {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct ScanCache {
     version: u32,
-    plan_hash: u64,
     entries: Vec<ScanCacheEntry>,
 }
 
+/// What one plugin file (or VST3 bundle) contained when it was last probed.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct ScanCacheEntry {
+    /// `scan_path_key` of the file / bundle.
     path: String,
     fingerprint: ScanFingerprint,
     plugins: Vec<PluginInfo>,
+    /// The probe crashed or hung, so `plugins` is file-name metadata only.
+    /// Kept so the next scan does not pay the probe timeout again; retried
+    /// when the file changes or the user forces a rescan.
+    #[serde(default)]
+    failed: bool,
 }
 
+/// mtime + size of a plugin's binary.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct ScanFingerprint {
     modified_ms: u64,
     len_bytes: u64,
-    exists: bool,
+}
+
+impl ScanFingerprint {
+    fn of(file: &Path) -> Self {
+        let meta = fs::metadata(file).ok();
+        Self {
+            modified_ms: meta.as_ref().and_then(|m| m.modified().ok()).and_then(system_time_to_ms).unwrap_or(0),
+            len_bytes: meta.map_or(0, |m| m.len()),
+        }
+    }
+}
+
+/// The entries of a cache file; none for an unreadable file or one written
+/// by another version (an old per-root cache is simply rebuilt).
+fn parse_cache(json: &str) -> Vec<ScanCacheEntry> {
+    match serde_json::from_str::<ScanCache>(json) {
+        Ok(cache) if cache.version == SCAN_CACHE_VERSION => cache.entries,
+        _ => Vec::new(),
+    }
+}
+
+/// Whether a cached entry stands in for probing the plugin again.
+fn use_cached(entry: &ScanCacheEntry, current: &ScanFingerprint, force: bool) -> bool {
+    entry.fingerprint == *current && !(entry.failed && force)
+}
+
+thread_local! {
+    /// Set when a probe on this thread crashed, hung or returned nothing
+    /// readable. A probe runs on the thread that scans its plugin, so
+    /// `ScanSession::plugins` reads it right after the scan closure.
+    static PROBE_FAILED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// One scan's view of the cache: what the last scan found, and what this
+/// one finds (which becomes the new cache — plugins no longer on disk drop
+/// out of it).
+struct ScanSession {
+    old: HashMap<String, ScanCacheEntry>,
+    new: parking_lot::Mutex<Vec<ScanCacheEntry>>,
+    /// Retry plugins whose probe failed last time.
+    force: bool,
+    /// Something was probed, so the cache file needs rewriting.
+    dirty: std::sync::atomic::AtomicBool,
+}
+
+impl ScanSession {
+    fn new(old: Vec<ScanCacheEntry>, force: bool) -> Self {
+        Self {
+            old: old.into_iter().map(|e| (e.path.clone(), e)).collect(),
+            new: parking_lot::Mutex::new(Vec::new()),
+            force,
+            dirty: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// The plugins in `path` (a plugin file or bundle whose binary is
+    /// `binary`): from the cache when the binary is unchanged, else from
+    /// `scan`, whose result is cached — including a failed probe.
+    fn plugins(&self, path: &Path, binary: &Path, scan: impl FnOnce() -> Vec<PluginInfo>) -> Vec<PluginInfo> {
+        let key = PluginScanner::scan_path_key(path);
+        let fingerprint = ScanFingerprint::of(binary);
+        let entry = match self.old.get(&key).filter(|e| use_cached(e, &fingerprint, self.force)) {
+            Some(entry) => entry.clone(),
+            None => {
+                PROBE_FAILED.set(false);
+                let plugins = scan();
+                self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+                ScanCacheEntry { path: key, fingerprint, plugins, failed: PROBE_FAILED.get() }
+            }
+        };
+        let plugins = entry.plugins.clone();
+        self.new.lock().push(entry);
+        plugins
+    }
 }
 
 impl PluginScanner {
@@ -133,30 +213,11 @@ impl PluginScanner {
         }
     }
 
-    fn plan_hash(roots: &[PathBuf]) -> u64 {
-        let mut hasher = DefaultHasher::new();
-        SCAN_CACHE_VERSION.hash(&mut hasher);
-        for root in roots {
-            Self::scan_path_key(root).hash(&mut hasher);
-        }
-        hasher.finish()
-    }
-
     fn cache_path() -> PathBuf {
         dirs::config_local_dir()
             .unwrap_or_else(std::env::temp_dir)
             .join("ReLightHost")
             .join("plugin-scan-cache.json")
-    }
-
-    fn load_cache(&self, plan_hash: u64) -> Option<ScanCache> {
-        let path = Self::cache_path();
-        let content = fs::read_to_string(path).ok()?;
-        let cache: ScanCache = serde_json::from_str(&content).ok()?;
-        if cache.version != SCAN_CACHE_VERSION || cache.plan_hash != plan_hash {
-            return None;
-        }
-        Some(cache)
     }
 
     fn save_cache(&self, cache: &ScanCache) {
@@ -169,95 +230,35 @@ impl PluginScanner {
         }
     }
 
-    fn fingerprint_path(root: &Path) -> ScanFingerprint {
-        // Recursively hash mtime + size of every file inside the directory
-        // (not just the directory entry) so new plugins in subdirectories are detected.
-        let mut modified_acc: u64 = 0;
-        let mut len_acc: u64 = 0;
-        let mut exists = false;
-
-        fn walk(dir: &Path, modified_acc: &mut u64, len_acc: &mut u64, exists: &mut bool) {
-            let Ok(rd) = fs::read_dir(dir) else { return };
-            for entry in rd.flatten() {
-                let p = entry.path();
-                if let Ok(meta) = fs::metadata(&p) {
-                    *exists = true;
-                    let mtime = meta.modified().ok()
-                        .and_then(system_time_to_ms)
-                        .unwrap_or(0);
-                    // FNV-style mix: XOR-rotate to avoid cancellation from equal values.
-                    *modified_acc ^= mtime.wrapping_add(p.as_os_str().len() as u64);
-                    *modified_acc = modified_acc.rotate_left(7);
-                    *len_acc = len_acc.wrapping_add(meta.len());
-                    if meta.is_dir() && !is_link_back_to_ancestor(&p, dir) {
-                        walk(&p, modified_acc, len_acc, exists);
-                    }
-                }
-            }
-        }
-
-        if root.is_dir() {
-            walk(root, &mut modified_acc, &mut len_acc, &mut exists);
-        } else if let Ok(meta) = fs::metadata(root) {
-            exists = true;
-            modified_acc = meta.modified().ok().and_then(system_time_to_ms).unwrap_or(0);
-            len_acc = meta.len();
-        }
-
-        ScanFingerprint { modified_ms: modified_acc, len_bytes: len_acc, exists }
-    }
-
-    /// Scan all configured paths for plugins
-    pub fn scan(&self, custom_paths: &[String]) -> Result<Vec<PluginInfo>> {
+    /// Scan all configured paths for plugins. Plugins whose binary is
+    /// unchanged since the last scan come from the cache (one entry per
+    /// plugin, so a new plugin costs one probe, not a re-probe of its whole
+    /// folder). `force`: also retry plugins whose probe failed last time.
+    pub fn scan(&self, custom_paths: &[String], force: bool) -> Result<Vec<PluginInfo>> {
         let mut plugins = Vec::new();
         let roots = self.combined_scan_paths(custom_paths);
-        let plan_hash = Self::plan_hash(&roots);
 
         // Always include built-in processors first so they appear at the top.
         plugins.extend(Self::builtin_plugins());
 
-        let mut cache = self.load_cache(plan_hash).unwrap_or(ScanCache {
-            version: SCAN_CACHE_VERSION,
-            plan_hash,
-            entries: Vec::new(),
-        });
-        let mut cache_dirty = false;
+        let cached = fs::read_to_string(Self::cache_path()).map(|json| parse_cache(&json)).unwrap_or_default();
+        let session = ScanSession::new(cached, force);
 
         for path in &roots {
             if path.exists() && path.is_dir() {
-                let fingerprint = Self::fingerprint_path(path);
-                let path_key = Self::scan_path_key(path);
-                let cache_entry = cache.entries.iter().find(|entry| entry.path == path_key);
-
-                if let Some(entry) = cache_entry {
-                    if entry.fingerprint == fingerprint {
-                        plugins.extend(entry.plugins.clone());
-                        log::info!("Using cached plugin scan for '{}' ({} plugins)", path.display(), entry.plugins.len());
-                        continue;
-                    }
-                }
-
                 // Always allow loose DLLs at the top level of any scan root.
                 // The DLL-skipping logic only activates when recursing into
                 // non-bundle subdirectories of a VST3/CLAP path (see scan_directory).
-                let failures_before = PROBE_FAILURES.load(std::sync::atomic::Ordering::Relaxed);
-                if let Ok(found) = self.scan_directory(path, true) {
-                    plugins.extend(found.clone());
-                    cache_dirty = true;
-                    cache.entries.retain(|entry| entry.path != path_key);
-                    // A crashed/hung probe left file-name metadata behind:
-                    // don't cache this root, so the next scan retries it.
-                    if PROBE_FAILURES.load(std::sync::atomic::Ordering::Relaxed) == failures_before {
-                        cache.entries.push(ScanCacheEntry { path: path_key, fingerprint, plugins: found });
-                    } else {
-                        log::info!("Not caching '{}': a plugin probe failed, next scan retries it", path.display());
-                    }
+                if let Ok(found) = self.scan_directory(path, true, &session) {
+                    plugins.extend(found);
                 }
             }
         }
 
-        if cache_dirty {
-            self.save_cache(&cache);
+        let entries = session.new.into_inner();
+        log::info!("Plugin scan: {} plugin files, {} from cache", entries.len(), entries.iter().filter(|e| session.old.contains_key(&e.path)).count());
+        if session.dirty.into_inner() || entries.len() != session.old.len() {
+            self.save_cache(&ScanCache { version: SCAN_CACHE_VERSION, entries });
         }
 
         let plugins = dedupe_plugins(plugins);
@@ -282,7 +283,7 @@ impl PluginScanner {
     /// skipped. This is set to `false` only when recursing into non-bundle
     /// subdirectories of a VST3/CLAP path, where DLLs are bundle-internal
     /// shared libraries rather than standalone VST2 plugins.
-    fn scan_directory(&self, dir: &Path, allow_loose_dll: bool) -> Result<Vec<PluginInfo>> {
+    fn scan_directory(&self, dir: &Path, allow_loose_dll: bool, session: &ScanSession) -> Result<Vec<PluginInfo>> {
         // Collect directory entries first so we can process them in parallel.
         let entries: Vec<std::path::PathBuf> = fs::read_dir(dir)?
             .filter_map(|e| e.ok())
@@ -301,7 +302,7 @@ impl PluginScanner {
                     // Check if this is a VST3 bundle (folder named *.vst3 on Windows)
                     if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
                         if ext.eq_ignore_ascii_case("vst3") {
-                            let plugins = self.scan_vst3_bundle(&path);
+                            let plugins = self.scan_vst3_bundle(&path, session);
                             if !plugins.is_empty() {
                                 return plugins;
                             }
@@ -310,7 +311,7 @@ impl PluginScanner {
                     // Check if a non-.vst3 folder is still a VST3 bundle by structure
                     #[cfg(target_os = "windows")]
                     if path.join("Contents").join("x86_64-win").is_dir() {
-                        let plugins = self.scan_vst3_bundle(&path);
+                        let plugins = self.scan_vst3_bundle(&path, session);
                         if !plugins.is_empty() {
                             return plugins;
                         }
@@ -324,7 +325,7 @@ impl PluginScanner {
                     } else {
                         allow_loose_dll
                     };
-                    self.scan_directory(&path, child_allow_loose_dll).unwrap_or_default()
+                    self.scan_directory(&path, child_allow_loose_dll, session).unwrap_or_default()
                 // File
                 } else if path.is_file() {
                     if !allow_loose_dll {
@@ -337,7 +338,7 @@ impl PluginScanner {
                             return Vec::new();
                         }
                     }
-                    self.scan_file(&path)
+                    self.scan_file(&path, session)
                 } else {
                     Vec::new()
                 }
@@ -354,7 +355,7 @@ impl PluginScanner {
     }
 
     /// Scan a VST3 bundle directory (Windows: PluginName.vst3/Contents/x86_64-win/PluginName.dll)
-    fn scan_vst3_bundle(&self, bundle_path: &Path) -> Vec<PluginInfo> {
+    fn scan_vst3_bundle(&self, bundle_path: &Path, session: &ScanSession) -> Vec<PluginInfo> {
         let Some(plugin_name) = bundle_path.file_stem().and_then(|s| s.to_str()) else {
             return Vec::new();
         };
@@ -373,11 +374,15 @@ impl PluginScanner {
         let dll_path = bundle_path.join("Contents").join("x86_64-linux").join(format!("{}.so", plugin_name));
 
         // Use bundle path for the record; resolve DLL path at launch time
-        let effective_path = if dll_path.exists() {
-            dll_path.to_string_lossy().to_string()
+        let (effective_path, binary) = if dll_path.exists() {
+            (dll_path.to_string_lossy().to_string(), dll_path.as_path())
         } else {
-            bundle_path.to_string_lossy().to_string()
+            (bundle_path.to_string_lossy().to_string(), bundle_path)
         };
+
+        // Everything below reads metadata (and may run plugin code): only
+        // when the bundle's binary changed since the last scan.
+        session.plugins(bundle_path, binary, || {
 
         // Try to read real metadata with no code execution first:
         //   1. moduleInfo.json — Steinberg SDK ≥ 3.7, static JSON in the bundle.
@@ -406,14 +411,15 @@ impl PluginScanner {
             )]);
 
         sub_plugins(&id, effective_path, PluginFormat::VST3, metas)
+        })
     }
 
     /// Try to scan a single file as a plugin (VST2 .dll, CLAP .clap)
-    fn scan_file(&self, path: &Path) -> Vec<PluginInfo> {
-        self.scan_file_inner(path).unwrap_or_default()
+    fn scan_file(&self, path: &Path, session: &ScanSession) -> Vec<PluginInfo> {
+        self.scan_file_inner(path, session).unwrap_or_default()
     }
 
-    fn scan_file_inner(&self, path: &Path) -> Option<Vec<PluginInfo>> {
+    fn scan_file_inner(&self, path: &Path, session: &ScanSession) -> Option<Vec<PluginInfo>> {
         let extension = path.extension()?.to_str()?;
         let format = PluginFormat::from_extension(extension)?;
 
@@ -444,6 +450,9 @@ impl PluginScanner {
         let filename = path.file_stem()?.to_str()?;
         let id = format!("{}::{}", format!("{:?}", format).to_lowercase(), filename);
 
+        // The probes below run plugin code: only when the file changed
+        // since the last scan.
+        Some(session.plugins(path, path, || {
         // For VST2, try to read real name/vendor/version from the binary.
         // For CLAP, briefly load the DLL to read the plugin descriptor.
         // For single-file VST3 (.vst3 files that are PE DLLs), try VERSIONINFO
@@ -474,7 +483,8 @@ impl PluginScanner {
             vec![single]
         };
 
-        Some(sub_plugins(&id, path.to_string_lossy().to_string(), format, metas))
+        sub_plugins(&id, path.to_string_lossy().to_string(), format, metas)
+        }))
     }
 }
 
@@ -984,11 +994,6 @@ pub fn scan_one_cli(args: &[String]) -> bool {
 /// Prefix of the `--scan-one` child's result line.
 const PROBE_SENTINEL: &str = "@@relighthost-scan-result@@";
 
-/// Probes that crashed, hung or returned nothing readable. `scan` compares
-/// it around each root and skips caching a root whose metadata is only the
-/// file-name fallback, so the next scan retries.
-static PROBE_FAILURES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
 /// Reads the child's stdout line by line until the sentinel line, ignoring
 /// whatever the plugin printed. `None` when stdout closes without one.
 fn read_probe_result(out: impl std::io::Read) -> Option<Vec<Meta>> {
@@ -1094,7 +1099,8 @@ fn probe_out_of_process(kind: ProbeKind, path: &Path) -> Vec<Meta> {
     // Generous: loader-style plugins (Supertone Clear: 260 KB stub + 25 MB
     // model) take 6-30 s just to hand out their factory, longer while other
     // probes run alongside. A failed probe falls back to file-name metadata
-    // and is not cached (PROBE_FAILURES), so the next scan retries it.
+    // and is cached as failed (PROBE_FAILED), so only a changed file or a
+    // forced rescan pays this again.
     const TIMEOUT: Duration = Duration::from_secs(60);
 
     let Ok(exe) = std::env::current_exe() else { return probe_in_process(kind, path) };
@@ -1107,7 +1113,7 @@ fn probe_out_of_process(kind: ProbeKind, path: &Path) -> Vec<Meta> {
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
     run_probe(cmd, TIMEOUT).unwrap_or_else(|| {
-        PROBE_FAILURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        PROBE_FAILED.set(true);
         log::warn!("Plugin crashed or hung while being scanned, skipped its metadata: {}", path.display());
         Vec::new()
     })
@@ -1302,7 +1308,8 @@ fn read_vst2_metadata(dll_path: &Path) -> Option<(String, String, String)> {
         extern "C" fn(*mut AEffect, i32, i32, isize, *mut c_void, f32) -> isize,
     ) -> *mut AEffect;
 
-    let lib = unsafe { Library::new(dll_path) }.ok()?;
+    // (its own directory is searched for the DLLs it depends on)
+    let lib: Library = crate::plugins::core::load_plugin_library(dll_path).ok()?;
     let entry: Symbol<PluginEntry> = unsafe {
         lib.get(b"VSTPluginMain\0")
             .or_else(|_| lib.get(b"main\0"))
@@ -1376,7 +1383,7 @@ mod multi_plugin_tests {
         )
         .unwrap();
 
-        let plugins = PluginScanner::new().scan_vst3_bundle(&bundle);
+        let plugins = PluginScanner::new().scan_vst3_bundle(&bundle, &ScanSession::new(Vec::new(), false));
         let _ = std::fs::remove_dir_all(bundle.parent().unwrap());
 
         assert_eq!(plugins.len(), 2);
@@ -1402,6 +1409,81 @@ mod multi_plugin_tests {
         assert_eq!(out.len(), 2, "overlapping roots list a file once");
         assert_eq!(out[0].id, "vst3::Clear");
         assert_eq!(out[1].id, "vst3::Clear@C:/VST3/Supertone/Clear.vst3");
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    fn info(name: &str) -> Vec<PluginInfo> {
+        sub_plugins("vst::x", "C:/x.dll".into(), PluginFormat::VST, vec![(name.into(), String::new(), String::new(), "Effect".into())])
+    }
+
+    #[test]
+    fn hit_miss_and_failed_retry_decisions() {
+        let fp = |m| ScanFingerprint { modified_ms: m, len_bytes: 10 };
+        let entry = |failed| ScanCacheEntry { path: "c:/x.dll".into(), fingerprint: fp(1), plugins: info("X"), failed };
+        assert!(use_cached(&entry(false), &fp(1), false), "unchanged: hit");
+        assert!(use_cached(&entry(false), &fp(1), true), "a forced rescan keeps good entries");
+        assert!(!use_cached(&entry(false), &fp(2), false), "changed file: miss");
+        assert!(use_cached(&entry(true), &fp(1), false), "a failed probe is not retried on its own");
+        assert!(!use_cached(&entry(true), &fp(1), true), "forced rescan retries it");
+        assert!(!use_cached(&entry(true), &fp(2), false), "so does a changed file");
+    }
+
+    #[test]
+    fn each_plugin_is_probed_once_and_a_failed_probe_is_remembered() {
+        let dir = std::env::temp_dir().join(format!("rh-cache-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (good, bad) = (dir.join("good.dll"), dir.join("bad.dll"));
+        std::fs::write(&good, b"v1").unwrap();
+        std::fs::write(&bad, b"v1").unwrap();
+        let probes = std::cell::Cell::new(0);
+        // One scan over both files; `bad`'s probe fails unless `bad_works`.
+        let scan = |old: Vec<ScanCacheEntry>, force: bool, bad_works: bool| {
+            let session = ScanSession::new(old, force);
+            session.plugins(&good, &good, || { probes.set(probes.get() + 1); info("Good") });
+            let found = session.plugins(&bad, &bad, || {
+                probes.set(probes.get() + 1);
+                PROBE_FAILED.set(!bad_works);
+                info(if bad_works { "Bad (real name)" } else { "bad" })
+            });
+            (session.new.into_inner(), found[0].name.clone())
+        };
+
+        let (cache, name) = scan(Vec::new(), false, false);
+        assert_eq!((probes.get(), name.as_str()), (2, "bad"));
+        assert_eq!(cache.iter().map(|e| e.failed).collect::<Vec<_>>(), [false, true]);
+
+        let (cache, name) = scan(cache, false, true);
+        assert_eq!((probes.get(), name.as_str()), (2, "bad"), "nothing re-probed, the failed one included");
+
+        let (cache, name) = scan(cache, true, true);
+        assert_eq!((probes.get(), name.as_str()), (3, "Bad (real name)"), "forced: only the failed plugin again");
+        assert!(cache.iter().all(|e| !e.failed));
+
+        std::fs::write(&good, b"version 2").unwrap();
+        let (cache, _) = scan(cache, false, true);
+        assert_eq!(probes.get(), 4, "only the changed file again");
+        assert_eq!(cache.len(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_cache_file_from_an_older_version_is_discarded() {
+        // v5: one entry per scan root, with a plan hash.
+        let v5 = r#"{ "version": 5, "plan_hash": 123, "entries": [ { "path": "c:/vst3",
+            "fingerprint": { "modified_ms": 1, "len_bytes": 2, "exists": true }, "plugins": [] } ] }"#;
+        assert!(parse_cache(v5).is_empty());
+        assert!(parse_cache("not json").is_empty());
+        assert!(parse_cache(r#"{ "version": 6 }"#).is_empty(), "truncated");
+
+        let entry = ScanCacheEntry { path: "c:/x.dll".into(), fingerprint: ScanFingerprint { modified_ms: 1, len_bytes: 2 }, plugins: info("X"), failed: true };
+        let json = serde_json::to_string(&ScanCache { version: SCAN_CACHE_VERSION, entries: vec![entry] }).unwrap();
+        let back = parse_cache(&json);
+        assert_eq!((back.len(), back[0].failed, back[0].plugins[0].name.as_str()), (1, true, "X"));
     }
 }
 
@@ -1520,8 +1602,7 @@ mod link_cycle_tests {
             return;
         }
 
-        let found = PluginScanner::new().scan_directory(&root, true).unwrap();
-        let _fingerprint = PluginScanner::fingerprint_path(&root); // must terminate
+        let found = PluginScanner::new().scan_directory(&root, true, &ScanSession::new(Vec::new(), false)).unwrap();
         let _ = std::fs::remove_dir(&link);
         let _ = std::fs::remove_dir_all(&root);
 

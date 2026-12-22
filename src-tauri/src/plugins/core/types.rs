@@ -52,6 +52,29 @@ pub struct PluginParameter {
     pub default: f64,
 }
 
+/// A parameter as the generic parameter panel shows it.
+#[derive(Debug, Clone, Serialize)]
+pub struct ParameterView {
+    #[serde(flatten)]
+    pub param: PluginParameter,
+    /// The plugin's own text for the current value ("-12.0"); empty if it gives none.
+    pub text: String,
+    /// Unit the plugin declares ("dB"); empty if none, or if `text` already carries it (CLAP).
+    pub unit: String,
+    /// Steps between min and max (1 = a switch); 0 = continuous.
+    pub steps: u32,
+}
+
+impl From<PluginParameter> for ParameterView {
+    fn from(param: PluginParameter) -> Self {
+        Self { param, text: String::new(), unit: String::new(), steps: 0 }
+    }
+}
+
+pub fn full_mix() -> f32 {
+    100.0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PluginInstanceInfo {
     pub instance_id: String,
@@ -70,4 +93,16 @@ pub struct PluginInstanceInfo {
     pub gui_open: bool,
     #[serde(default)]
     pub sub_index: u32,
+    /// Wet share of the slot's output in percent (100 = plugin only).
+    #[serde(default = "full_mix")]
+    pub mix: f32,
+    /// Output trim in dB.
+    #[serde(default)]
+    pub gain_db: f32,
+    /// A/B: the B slot is the live one.
+    #[serde(default)]
+    pub ab_b: bool,
+    /// Hosted in its own process (plugins::sandbox).
+    #[serde(default)]
+    pub isolated: bool,
 }

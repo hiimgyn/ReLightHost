@@ -17,6 +17,9 @@ use anyhow::{anyhow, Result};
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use crate::plugins::core::{crash_protection::guard_native, transport};
+use crate::plugins::processor::vst3_host::{PendingParams, PENDING_CAPACITY};
+use crate::plugins::types::{ParameterView, PluginParameter};
 
 // ── CLAP ABI constants ───────────────────────────────────────────────────────
 
@@ -24,6 +27,139 @@ const CLAP_PLUGIN_FACTORY_ID : &[u8] = b"clap.plugin-factory\0";
 const CLAP_EXT_STATE         : &[u8] = b"clap.state\0";
 const CLAP_EXT_GUI           : &[u8] = b"clap.gui\0";
 const CLAP_EXT_LATENCY       : &[u8] = b"clap.latency\0";
+const CLAP_EXT_AUDIO_PORTS   : &[u8] = b"clap.audio-ports\0";
+const CLAP_EXT_PARAMS        : &[u8] = b"clap.params\0";
+const CLAP_NAME_SIZE: usize = 256;
+const CLAP_PATH_SIZE: usize = 1024;
+
+/// `clap_audio_port_info_t`.
+#[repr(C)]
+struct ClapAudioPortInfo {
+    id: u32,
+    name: [c_char; CLAP_NAME_SIZE],
+    flags: u32,
+    channel_count: u32,
+    port_type: *const c_char,
+    in_place_pair: u32,
+}
+
+/// `clap_plugin_audio_ports_t`. Main thread.
+#[repr(C)]
+struct ClapPluginAudioPorts {
+    count: Option<unsafe extern "C" fn(*const ClapPlugin, bool) -> u32>,
+    get: Option<unsafe extern "C" fn(*const ClapPlugin, u32, bool, *mut ClapAudioPortInfo) -> bool>,
+}
+
+/// `clap_param_info_t`.
+#[repr(C)]
+struct ClapParamInfo {
+    id: u32,
+    flags: u32,
+    cookie: *mut c_void,
+    name: [c_char; CLAP_NAME_SIZE],
+    module: [c_char; CLAP_PATH_SIZE],
+    min_value: f64,
+    max_value: f64,
+    default_value: f64,
+}
+const CLAP_PARAM_IS_STEPPED: u32 = 1 << 0;
+const CLAP_PARAM_IS_HIDDEN: u32 = 1 << 2;
+const CLAP_PARAM_IS_READONLY: u32 = 1 << 3;
+
+/// `clap_plugin_params_t`. `count`/`get_info`/`get_value`/`value_to_text` are main-thread calls.
+#[repr(C)]
+struct ClapPluginParams {
+    count: Option<unsafe extern "C" fn(*const ClapPlugin) -> u32>,
+    get_info: Option<unsafe extern "C" fn(*const ClapPlugin, u32, *mut ClapParamInfo) -> bool>,
+    get_value: Option<unsafe extern "C" fn(*const ClapPlugin, u32, *mut f64) -> bool>,
+    /// (plugin, param id, value, out buffer, its capacity).
+    value_to_text: Option<unsafe extern "C" fn(*const ClapPlugin, u32, f64, *mut c_char, u32) -> bool>,
+    // text_to_value, flush: not used.
+    _text_to_value: *const c_void,
+    _flush: *const c_void,
+}
+
+/// `clap_event_header_t`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ClapEventHeader {
+    size: u32,
+    time: u32,
+    space_id: u16,
+    type_: u16,
+    flags: u32,
+}
+const CLAP_CORE_EVENT_SPACE_ID: u16 = 0;
+const CLAP_EVENT_PARAM_VALUE: u16 = 5;
+const CLAP_EVENT_TRANSPORT: u16 = 9;
+
+/// `clap_event_param_value_t`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ClapEventParamValue {
+    header: ClapEventHeader,
+    param_id: u32,
+    cookie: *mut c_void,
+    note_id: i32,
+    port_index: i16,
+    channel: i16,
+    key: i16,
+    value: f64,
+}
+
+/// `clap_event_transport_t`. Beat / second positions are fixed point
+/// (`CLAP_BEATTIME_FACTOR` = `CLAP_SECTIME_FACTOR` = 2^31).
+#[repr(C)]
+pub struct ClapEventTransport {
+    header: ClapEventHeader,
+    flags: u32,
+    song_pos_beats: i64,
+    song_pos_seconds: i64,
+    tempo: f64,
+    tempo_inc: f64,
+    loop_start_beats: i64,
+    loop_end_beats: i64,
+    loop_start_seconds: i64,
+    loop_end_seconds: i64,
+    bar_start: i64,
+    bar_number: i32,
+    tsig_num: u16,
+    tsig_denom: u16,
+}
+const CLAP_TIME_FACTOR: f64 = (1i64 << 31) as f64;
+// HAS_TEMPO | HAS_BEATS_TIMELINE | HAS_SECONDS_TIMELINE | HAS_TIME_SIGNATURE | IS_PLAYING
+const CLAP_TRANSPORT_FLAGS: u32 = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4);
+const _: () = assert!(std::mem::size_of::<ClapEventParamValue>() == 56 && std::mem::size_of::<ClapEventTransport>() == 104);
+
+/// The host transport (core::transport) at `sample_pos`.
+fn transport_event(sample_pos: i64, sample_rate: f64) -> ClapEventTransport {
+    let quarters = transport::quarters(sample_pos, sample_rate);
+    let bar_start = transport::bar_start(quarters);
+    let bar_len = transport::TIME_SIG_NUM as f64 * 4.0 / transport::TIME_SIG_DENOM as f64;
+    let seconds = if sample_rate > 0.0 { sample_pos as f64 / sample_rate } else { 0.0 };
+    ClapEventTransport {
+        header: ClapEventHeader {
+            size: std::mem::size_of::<ClapEventTransport>() as u32,
+            time: 0,
+            space_id: CLAP_CORE_EVENT_SPACE_ID,
+            type_: CLAP_EVENT_TRANSPORT,
+            flags: 0,
+        },
+        flags: CLAP_TRANSPORT_FLAGS,
+        song_pos_beats: (quarters * CLAP_TIME_FACTOR).round() as i64,
+        song_pos_seconds: (seconds * CLAP_TIME_FACTOR).round() as i64,
+        tempo: transport::tempo_bpm(),
+        tempo_inc: 0.0,
+        loop_start_beats: 0,
+        loop_end_beats: 0,
+        loop_start_seconds: 0,
+        loop_end_seconds: 0,
+        bar_start: (bar_start * CLAP_TIME_FACTOR).round() as i64,
+        bar_number: (bar_start / bar_len) as i32,
+        tsig_num: transport::TIME_SIG_NUM,
+        tsig_denom: transport::TIME_SIG_DENOM,
+    }
+}
 
 /// `clap_plugin_latency_t`.
 #[repr(C)]
@@ -122,7 +258,7 @@ pub struct ClapOutputEvents {
 pub struct ClapProcess {
     pub steady_time         : i64,
     pub frames_count        : u32,
-    pub transport           : *const c_void,
+    pub transport           : *const ClapEventTransport,
     pub audio_inputs        : *const ClapAudioBuffer,
     pub audio_outputs       : *mut ClapAudioBuffer,
     pub audio_inputs_count  : u32,
@@ -256,11 +392,45 @@ impl MainThreadTarget {
     }
 }
 
-// ── Empty event queues (required by CLAP spec; may not be null) ──────────────
+// ── Event queues (required by CLAP spec; may not be null) ────────────────────
 
-unsafe extern "C" fn evts_size(_: *const ClapInputEvents) -> u32 { 0 }
-unsafe extern "C" fn evts_get (_: *const ClapInputEvents, _: u32) -> *const u8 { std::ptr::null() }
+/// Input events: `ctx` is the processor's `Vec<ClapEventParamValue>` — the
+/// host's parameter edits for this block (usually empty).
+unsafe extern "C" fn evts_size(list: *const ClapInputEvents) -> u32 {
+    let events = &*((*list).ctx as *const Vec<ClapEventParamValue>);
+    events.len() as u32
+}
+unsafe extern "C" fn evts_get(list: *const ClapInputEvents, index: u32) -> *const u8 {
+    let events = &*((*list).ctx as *const Vec<ClapEventParamValue>);
+    events
+        .get(index as usize)
+        .map_or(std::ptr::null(), |e| e as *const ClapEventParamValue as *const u8)
+}
 unsafe extern "C" fn evts_try_push(_: *const ClapOutputEvents, _: *const u8) -> bool { true }
+
+#[allow(clippy::ptr_arg)] // the callbacks read `ctx` back as this very Vec
+fn input_events(events: &Vec<ClapEventParamValue>) -> ClapInputEvents {
+    ClapInputEvents { ctx: events as *const Vec<ClapEventParamValue> as *mut c_void, size: Some(evts_size), get: Some(evts_get) }
+}
+
+fn param_value_event(param_id: u32, value: f64) -> ClapEventParamValue {
+    ClapEventParamValue {
+        header: ClapEventHeader {
+            size: std::mem::size_of::<ClapEventParamValue>() as u32,
+            time: 0,
+            space_id: CLAP_CORE_EVENT_SPACE_ID,
+            type_: CLAP_EVENT_PARAM_VALUE,
+            flags: 0,
+        },
+        param_id,
+        cookie: std::ptr::null_mut(), // allowed: the plugin looks the id up
+        note_id: -1,
+        port_index: -1,
+        channel: -1,
+        key: -1,
+        value,
+    }
+}
 
 // ── Send wrapper for raw plugin pointer ──────────────────────────────────────
 
@@ -404,47 +574,158 @@ unsafe fn start_processing_once(plugin: *const ClapPlugin, started: &mut bool) {
     }
 }
 
-/// One `process()` call. The input is copied into `in_l`/`in_r` first:
-/// CLAP only allows input and output to alias when the plugin declares an
-/// in-place pair, and a plugin that writes an output sample before reading
-/// the matching (or a later) input sample would otherwise read its own output.
-unsafe fn process_separate(
-    plugin: *const ClapPlugin,
-    in_l: &mut [f32],
-    in_r: &mut [f32],
-    left: &mut [f32],
-    right: &mut [f32],
-) {
-    let Some(process_fn) = (*plugin).process else { return };
-    let frames = left.len().min(right.len()).min(in_l.len()).min(in_r.len());
-    in_l[..frames].copy_from_slice(&left[..frames]);
-    in_r[..frames].copy_from_slice(&right[..frames]);
+/// Channel counts of the plugin's input or output ports (`clap.audio-ports`).
+unsafe fn query_ports(plugin: *const ClapPlugin, ext: *const ClapPluginAudioPorts, is_input: bool) -> Vec<u32> {
+    let (Some(count), Some(get)) = ((*ext).count, (*ext).get) else { return Vec::new() };
+    (0..count(plugin, is_input))
+        .map(|i| {
+            let mut info: ClapAudioPortInfo = std::mem::zeroed();
+            if get(plugin, i, is_input, &mut info) { info.channel_count } else { 0 }
+        })
+        .collect()
+}
 
-    let mut in_ptrs: [*mut f32; 2] = [in_l.as_mut_ptr(), in_r.as_mut_ptr()];
-    let mut out_ptrs: [*mut f32; 2] = [left.as_mut_ptr(), right.as_mut_ptr()];
-    let null64: *mut *mut f64 = std::ptr::null_mut();
-    let in_buf = ClapAudioBuffer {
-        data32: in_ptrs.as_mut_ptr(), data64: null64,
-        channel_count: 2, latency: 0, constant_mask: 0,
-    };
-    let mut out_buf = ClapAudioBuffer {
-        data32: out_ptrs.as_mut_ptr(), data64: null64,
-        channel_count: 2, latency: 0, constant_mask: 0,
-    };
-    let in_evts = ClapInputEvents { ctx: std::ptr::null_mut(), size: Some(evts_size), get: Some(evts_get) };
-    let mut out_evts = ClapOutputEvents { ctx: std::ptr::null_mut(), try_push: Some(evts_try_push) };
-    let proc_data = ClapProcess {
-        steady_time        : -1,
-        frames_count       : frames as u32,
-        transport          : std::ptr::null(),
-        audio_inputs       : &in_buf,
-        audio_outputs      : &mut out_buf,
-        audio_inputs_count : 1,
-        audio_outputs_count: 1,
-        in_events          : &in_evts,
-        out_events         : &mut out_evts,
-    };
-    process_fn(plugin, &proc_data);
+/// A buffer for every audio port the plugin declares. Port 0 is the main
+/// port and carries the chain's stereo signal (a mono main input gets
+/// (L+R)/2, a mono main output is copied to both sides); every further
+/// input port (sidechain) reads silence and every further output port
+/// writes to a scratch buffer. All pre-allocated: `process` never allocates.
+struct AudioPorts {
+    /// Channels per port.
+    in_channels: Vec<u32>,
+    out_channels: Vec<u32>,
+    /// Copy of the main input (sized `max_frames`).
+    in_l: Vec<f32>,
+    in_r: Vec<f32>,
+    zeros: Vec<f32>,
+    discard: Vec<f32>,
+    /// One pointer per channel, all ports in a row; rewritten per call.
+    in_ptrs: Vec<*mut f32>,
+    out_ptrs: Vec<*mut f32>,
+    in_bufs: Vec<ClapAudioBuffer>,
+    out_bufs: Vec<ClapAudioBuffer>,
+}
+
+impl AudioPorts {
+    /// One stereo input and output: what a plugin without the
+    /// `clap.audio-ports` extension is given.
+    fn stereo(max_frames: usize) -> Self {
+        Self::new(vec![2], vec![2], max_frames).expect("stereo layout")
+    }
+
+    fn new(in_channels: Vec<u32>, out_channels: Vec<u32>, max_frames: usize) -> Result<Self> {
+        let main_ok = |c: Option<&u32>| c.is_some_and(|c| (1..=2).contains(c));
+        if !main_ok(out_channels.first()) || !(in_channels.is_empty() || main_ok(in_channels.first())) {
+            return Err(anyhow!(
+                "unsupported main port layout ({} in / {} out channels)",
+                in_channels.first().copied().unwrap_or(0), out_channels.first().copied().unwrap_or(0)
+            ));
+        }
+        let blank = |ports: &[u32]| -> Vec<ClapAudioBuffer> {
+            ports.iter().map(|_| ClapAudioBuffer {
+                data32: std::ptr::null_mut(), data64: std::ptr::null_mut(),
+                channel_count: 0, latency: 0, constant_mask: 0,
+            }).collect()
+        };
+        Ok(Self {
+            in_l: vec![0.0; max_frames],
+            in_r: vec![0.0; max_frames],
+            zeros: vec![0.0; max_frames],
+            discard: vec![0.0; max_frames],
+            in_ptrs: vec![std::ptr::null_mut(); in_channels.iter().sum::<u32>() as usize],
+            out_ptrs: vec![std::ptr::null_mut(); out_channels.iter().sum::<u32>() as usize],
+            in_bufs: blank(&in_channels),
+            out_bufs: blank(&out_channels),
+            in_channels,
+            out_channels,
+        })
+    }
+
+    /// One `process()` call of at most `max_frames` frames. The main input is
+    /// copied first: CLAP only allows input and output to alias when the
+    /// plugin declares an in-place pair, and a plugin that writes an output
+    /// sample before reading the matching (or a later) input sample would
+    /// otherwise read its own output. `Err`: native fault inside the plugin.
+    unsafe fn process(
+        &mut self,
+        plugin: *const ClapPlugin,
+        left: &mut [f32],
+        right: &mut [f32],
+        steady_time: i64,
+        transport: *const ClapEventTransport,
+        in_events: &ClapInputEvents,
+    ) -> Result<(), u32> {
+        let Some(process_fn) = (*plugin).process else { return Ok(()) };
+        let frames = left.len().min(right.len()).min(self.in_l.len());
+        match self.in_channels.first() {
+            Some(1) => {
+                for i in 0..frames {
+                    self.in_l[i] = (left[i] + right[i]) * 0.5;
+                }
+            }
+            Some(_) => {
+                self.in_l[..frames].copy_from_slice(&left[..frames]);
+                self.in_r[..frames].copy_from_slice(&right[..frames]);
+            }
+            None => {}
+        }
+        if self.in_channels.len() > 1 {
+            self.zeros[..frames].fill(0.0); // a plugin may have written to it
+        }
+
+        let mut next = 0;
+        for (port, &channels) in self.in_channels.iter().enumerate() {
+            let first = next;
+            for ch in 0..channels {
+                self.in_ptrs[next] = match (port, ch) {
+                    (0, 0) => self.in_l.as_mut_ptr(),
+                    (0, _) => self.in_r.as_mut_ptr(),
+                    _ => self.zeros.as_mut_ptr(),
+                };
+                next += 1;
+            }
+            self.in_bufs[port] = ClapAudioBuffer {
+                data32: self.in_ptrs.as_mut_ptr().add(first), data64: std::ptr::null_mut(),
+                channel_count: channels, latency: 0, constant_mask: 0,
+            };
+        }
+        let mut next = 0;
+        for (port, &channels) in self.out_channels.iter().enumerate() {
+            let first = next;
+            for ch in 0..channels {
+                self.out_ptrs[next] = match (port, ch) {
+                    (0, 0) => left.as_mut_ptr(),
+                    (0, _) => right.as_mut_ptr(),
+                    _ => self.discard.as_mut_ptr(),
+                };
+                next += 1;
+            }
+            self.out_bufs[port] = ClapAudioBuffer {
+                data32: self.out_ptrs.as_mut_ptr().add(first), data64: std::ptr::null_mut(),
+                channel_count: channels, latency: 0, constant_mask: 0,
+            };
+        }
+
+        let mut out_evts = ClapOutputEvents { ctx: std::ptr::null_mut(), try_push: Some(evts_try_push) };
+        let proc_data = ClapProcess {
+            steady_time,
+            frames_count       : frames as u32,
+            transport,
+            audio_inputs       : self.in_bufs.as_ptr(),
+            audio_outputs      : self.out_bufs.as_mut_ptr(),
+            audio_inputs_count : self.in_bufs.len() as u32,
+            audio_outputs_count: self.out_bufs.len() as u32,
+            in_events,
+            out_events         : &mut out_evts,
+        };
+        guard_native(&mut || {
+            process_fn(plugin, &proc_data);
+        })?;
+        if self.out_channels[0] == 1 {
+            right[..frames].copy_from_slice(&left[..frames]);
+        }
+        Ok(())
+    }
 }
 
 // ── Public processor type ────────────────────────────────────────────────────
@@ -459,6 +740,7 @@ pub struct ClapProcessor {
     state_ext : Option<*const ClapPluginState>,
     gui_ext   : Option<*const ClapPluginGui>,
     latency_ext: Option<*const ClapPluginLatency>,
+    params_ext: Option<*const ClapPluginParams>,
     /// Counted `clap_entry` use; dropped after the plugin is destroyed and
     /// before the library.
     _entry    : EntryRef,
@@ -469,9 +751,14 @@ pub struct ClapProcessor {
     /// `process_stereo` must chunk to this size rather than pass the raw
     /// block through (see the identical fix already applied to vst3.rs).
     max_frames: u32,
-    /// Copy of the input for `process_separate` (sized `max_frames`).
-    in_l      : Vec<f32>,
-    in_r      : Vec<f32>,
+    sample_rate: f64,
+    ports     : AudioPorts,
+    /// Host parameter edits waiting for the audio thread; delivered as
+    /// input events with the next `process()`.
+    pending_params: PendingParams,
+    /// Audio-thread scratch for those (pre-allocated).
+    param_scratch: Vec<(u32, f64)>,
+    param_events: Vec<ClapEventParamValue>,
     /// `start_processing` runs lazily on the audio thread.
     processing_started: bool,
     main_thread: Arc<MainThreadTarget>,
@@ -495,7 +782,7 @@ impl ClapProcessor {
             // library-load lock (see plugins::core::LIBRARY_LOAD_LOCK);
             // plugin init/activate run outside it.
             let load_guard = crate::plugins::core::LIBRARY_LOAD_LOCK.lock();
-            let lib = libloading::Library::new(path)
+            let lib = crate::plugins::core::load_plugin_library(std::path::Path::new(path))
                 .map_err(|e| anyhow!("Failed to load CLAP '{}': {}", path, e))?;
 
             // Resolve `clap_entry` export.
@@ -591,6 +878,24 @@ impl ClapProcessor {
             }
             let bs = block_size as u32;
             let max_frames = bs.max(4096);
+            let get_ext = (*plugin).get_extension;
+
+            // Audio ports are fixed while the plugin is active: ask before
+            // activating. Without the extension, one stereo in and out.
+            let ports_ext = get_ext
+                .map(|f| f(plugin, CLAP_EXT_AUDIO_PORTS.as_ptr() as *const c_char) as *const ClapPluginAudioPorts)
+                .filter(|p| !p.is_null());
+            let ports = match ports_ext {
+                Some(ext) => AudioPorts::new(query_ports(plugin, ext, true), query_ports(plugin, ext, false), max_frames as usize),
+                None => Ok(AudioPorts::stereo(max_frames as usize)),
+            };
+            let ports = match ports {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = destroy("audio-ports");
+                    return Err(anyhow!("'{}': {}", name_str, e));
+                }
+            };
             if let Some(f) = (*plugin).activate {
                 if !f(plugin, sample_rate, 1, max_frames) {
                     return Err(destroy("activate"));
@@ -598,7 +903,6 @@ impl ClapProcessor {
             }
 
             // Cache optional extension pointers.
-            let get_ext = (*plugin).get_extension;
             let state_ext = get_ext.and_then(|f| {
                 let p = f(plugin, CLAP_EXT_STATE.as_ptr() as *const c_char);
                 if p.is_null() { None } else { Some(p as *const ClapPluginState) }
@@ -611,6 +915,10 @@ impl ClapProcessor {
                 let p = f(plugin, CLAP_EXT_GUI.as_ptr() as *const c_char);
                 if p.is_null() { None } else { Some(p as *const ClapPluginGui) }
             });
+            let params_ext = get_ext.and_then(|f| {
+                let p = f(plugin, CLAP_EXT_PARAMS.as_ptr() as *const c_char);
+                if p.is_null() { None } else { Some(p as *const ClapPluginParams) }
+            });
 
             log::info!("CLAP processor ready for '{}'", name_str);
             Ok(Self {
@@ -618,10 +926,14 @@ impl ClapProcessor {
                 state_ext,
                 gui_ext,
                 latency_ext,
+                params_ext,
                 _entry    : entry_ref,
                 max_frames,
-                in_l      : vec![0.0; max_frames as usize],
-                in_r      : vec![0.0; max_frames as usize],
+                sample_rate,
+                ports,
+                pending_params: PendingParams::default(),
+                param_scratch: Vec::with_capacity(PENDING_CAPACITY),
+                param_events: Vec::with_capacity(PENDING_CAPACITY),
                 processing_started: false,
                 main_thread,
                 _host     : host_box,
@@ -636,33 +948,130 @@ impl ClapProcessor {
     /// `activate()`) — the CLAP host contract forbids exceeding it per
     /// call, and the real-time callback's block size can vary at runtime
     /// and exceed what was negotiated at load time.
-    pub fn process_stereo(&mut self, left: &mut [f32], right: &mut [f32]) {
+    ///
+    /// `Err(code)`: a native fault inside the plugin — never call it again.
+    pub fn process_stereo(&mut self, left: &mut [f32], right: &mut [f32]) -> Result<bool, u32> {
         let total = left.len().min(right.len());
-        if total == 0 { return; }
         let max_frames = self.max_frames.max(1) as usize;
+
+        // Host parameter edits since the last block go with the first
+        // chunk. Both vecs have PENDING_CAPACITY, so nothing reallocates.
+        self.param_scratch.clear();
+        self.pending_params.try_drain_into(&mut self.param_scratch);
+        self.param_events.clear();
+        self.param_events.extend(self.param_scratch.iter().map(|&(id, value)| param_value_event(id, value)));
 
         let mut offset = 0;
         while offset < total {
             let n = (total - offset).min(max_frames);
-            self.process_chunk(&mut left[offset..offset + n], &mut right[offset..offset + n]);
+            let done = self.process_chunk(&mut left[offset..offset + n], &mut right[offset..offset + n], offset);
+            self.param_events.clear();
+            done?;
             offset += n;
         }
+        Ok(true)
     }
 
-    fn process_chunk(&mut self, left: &mut [f32], right: &mut [f32]) {
-        let n = left.len().min(right.len());
+    /// `offset`: samples into the host block (for the transport position).
+    fn process_chunk(&mut self, left: &mut [f32], right: &mut [f32], offset: usize) -> Result<(), u32> {
         unsafe {
             start_processing_once(self.plugin.0, &mut self.processing_started);
-            process_separate(self.plugin.0, &mut self.in_l[..n], &mut self.in_r[..n], left, right);
+            let pos = transport::position() + offset as i64;
+            let transport = transport_event(pos, self.sample_rate);
+            let in_events = input_events(&self.param_events);
+            self.ports.process(self.plugin.0, left, right, pos, &transport, &in_events)
         }
     }
 
-    /// Latency the plugin reports (CLAP `latency` extension).
-    pub fn latency_samples(&self) -> u32 {
-        match self.latency_ext {
-            Some(ext) => unsafe { (*ext).get.map(|f| f(self.plugin.0)).unwrap_or(0) },
-            None => 0,
+    /// `clap_plugin.reset()`: clears delay lines / tails after the plugin sat
+    /// bypassed. An audio-thread call in CLAP (unlike the VST equivalents).
+    pub fn reset(&mut self) -> Result<(), u32> {
+        let plugin = self.plugin.0;
+        match unsafe { (*plugin).reset } {
+            Some(f) if self.processing_started => guard_native(&mut || unsafe { f(plugin) }),
+            _ => Ok(()),
         }
+    }
+
+    /// Queue for host parameter edits (plain values, see [`Self::read_parameters`]).
+    pub fn pending_params(&self) -> PendingParams {
+        self.pending_params.clone()
+    }
+
+    /// (plugin, latency extension) for [`Self::read_latency`], like
+    /// [`Self::state_handles`].
+    pub fn latency_handles(&self) -> Option<(usize, usize)> {
+        self.latency_ext.map(|ext| (self.plugin.0 as usize, ext as usize))
+    }
+
+    /// Latency the plugin reports (CLAP `latency` extension). Main thread.
+    ///
+    /// # Safety
+    /// As for [`Self::save_state`], with handles from [`Self::latency_handles`].
+    pub unsafe fn read_latency(plugin: usize, ext: usize) -> u32 {
+        let ext = ext as *const ClapPluginLatency;
+        (*ext).get.map(|f| f(plugin as *const ClapPlugin)).unwrap_or(0)
+    }
+
+    /// (plugin, params extension) for [`Self::read_parameters`], like
+    /// [`Self::state_handles`].
+    pub fn params_handles(&self) -> Option<(usize, usize)> {
+        self.params_ext.map(|ext| (self.plugin.0 as usize, ext as usize))
+    }
+
+    /// The plugin's visible, writable parameters with their current values,
+    /// in the plugin's own (plain) range, and its text for each. Main thread.
+    ///
+    /// # Safety
+    /// As for [`Self::save_state`], with handles from [`Self::params_handles`].
+    pub unsafe fn read_parameters(plugin: usize, ext: usize) -> Vec<ParameterView> {
+        let (plugin_ptr, ext_ptr) = (plugin as *const ClapPlugin, ext as *const ClapPluginParams);
+        let (Some(count), Some(get_info)) = ((*ext_ptr).count, (*ext_ptr).get_info) else { return Vec::new() };
+        let mut out = Vec::new();
+        for index in 0..count(plugin_ptr) {
+            let mut info: ClapParamInfo = std::mem::zeroed();
+            if !get_info(plugin_ptr, index, &mut info) || info.flags & (CLAP_PARAM_IS_HIDDEN | CLAP_PARAM_IS_READONLY) != 0 {
+                continue;
+            }
+            info.name[CLAP_NAME_SIZE - 1] = 0;
+            let mut value = info.default_value;
+            if let Some(get_value) = (*ext_ptr).get_value {
+                get_value(plugin_ptr, info.id, &mut value);
+            }
+            // A stepped parameter takes whole values only.
+            let span = info.max_value - info.min_value;
+            let stepped = info.flags & CLAP_PARAM_IS_STEPPED != 0 && span >= 1.0 && span <= u32::MAX as f64;
+            out.push(ParameterView {
+                param: PluginParameter {
+                    id: info.id,
+                    name: CStr::from_ptr(info.name.as_ptr()).to_string_lossy().into_owned(),
+                    value,
+                    min: info.min_value,
+                    max: info.max_value,
+                    default: info.default_value,
+                },
+                text: Self::param_text(plugin, ext, info.id, value),
+                unit: String::new(), // CLAP's text carries the unit
+                steps: if stepped { span.round() as u32 } else { 0 },
+            });
+        }
+        out
+    }
+
+    /// The plugin's text for `value` (`clap_plugin_params.value_to_text`);
+    /// empty if it gives none. Main thread.
+    ///
+    /// # Safety
+    /// As for [`Self::read_parameters`].
+    pub unsafe fn param_text(plugin: usize, ext: usize, param_id: u32, value: f64) -> String {
+        let (plugin, ext) = (plugin as *const ClapPlugin, ext as *const ClapPluginParams);
+        let Some(value_to_text) = (*ext).value_to_text else { return String::new() };
+        let mut buf = [0 as c_char; CLAP_NAME_SIZE];
+        if !value_to_text(plugin, param_id, value, buf.as_mut_ptr(), buf.len() as u32) {
+            return String::new();
+        }
+        buf[CLAP_NAME_SIZE - 1] = 0;
+        CStr::from_ptr(buf.as_ptr()).to_string_lossy().trim().to_string()
     }
 
     /// (plugin, state extension) pointers as integers, or `None` without a
@@ -674,6 +1083,7 @@ impl ClapProcessor {
     }
 
     /// Serialise plugin state (CLAP state extension `save`). Main thread.
+    /// Empty when the plugin reports a failure.
     ///
     /// # Safety
     /// `plugin` and `ext` must come from [`Self::state_handles`] of a
@@ -684,7 +1094,11 @@ impl ClapProcessor {
         let save_fn = match (*ext).save { Some(f) => f, None => return Vec::new() };
         let mut ctx = WriteCtx(Vec::new());
         let stream  = ClapOStream { ctx: &mut ctx as *mut WriteCtx as *mut c_void, write: Some(state_write_cb) };
-        save_fn(plugin as *const ClapPlugin, &stream);
+        // A failed save may have written part of a state: never hand that
+        // out as the plugin's state.
+        if !save_fn(plugin as *const ClapPlugin, &stream) {
+            return Vec::new();
+        }
         ctx.0
     }
 
@@ -735,7 +1149,7 @@ impl Drop for ClapProcessor {
 /// briefly loading it. Returns `None` if the file cannot be interrogated.
 pub fn read_clap_metadata(path: &std::path::Path) -> Option<Vec<(String, String, String)>> {
     unsafe {
-        let lib  = libloading::Library::new(path).ok()?;
+        let lib  = crate::plugins::core::load_plugin_library(path).ok()?;
         let sym  : libloading::Symbol<*const ClapPluginEntry> = lib.get(b"clap_entry\0").ok()?;
         let entry = &**sym;
 
@@ -842,14 +1256,160 @@ mod process_tests {
         p
     }
 
+    /// Runs one block with no events and no transport.
+    unsafe fn run(ports: &mut AudioPorts, plugin: &ClapPlugin, l: &mut [f32], r: &mut [f32]) -> Result<(), u32> {
+        let events = Vec::new();
+        ports.process(plugin, l, r, 0, std::ptr::null(), &input_events(&events))
+    }
+
     #[test]
     fn plugin_sees_an_unmodified_input_buffer() {
         let plugin = fake_plugin();
-        let (mut sl, mut sr) = (vec![0.0f32; 8], vec![0.0f32; 8]);
+        let mut ports = AudioPorts::stereo(8);
         let (mut l, mut r) = ([1.0f32, 2.0, 3.0, 4.0], [-1.0f32, -2.0, -3.0, -4.0]);
-        unsafe { process_separate(&plugin, &mut sl, &mut sr, &mut l, &mut r) };
+        unsafe { run(&mut ports, &plugin, &mut l, &mut r) }.unwrap();
         assert_eq!(l, [0.0, 1.0, 2.0, 3.0]);
         assert_eq!(r, [0.0, -1.0, -2.0, -3.0]);
+    }
+
+    /// Mono main in/out plus a stereo sidechain in and a stereo aux out:
+    /// out0 = in0 + sidechain L + sidechain R; the aux out gets 9.0.
+    unsafe extern "C" fn sidechain_process(_: *const ClapPlugin, p: *const ClapProcess) -> i32 {
+        let p = &*p;
+        assert_eq!((p.audio_inputs_count, p.audio_outputs_count), (2, 2));
+        let (main_in, side) = (&*p.audio_inputs, &*p.audio_inputs.add(1));
+        let (main_out, aux) = (&*p.audio_outputs, &*p.audio_outputs.add(1));
+        assert_eq!((main_in.channel_count, side.channel_count, main_out.channel_count, aux.channel_count), (1, 2, 1, 2));
+        for i in 0..p.frames_count as usize {
+            *(*main_out.data32).add(i) = *(*main_in.data32).add(i) + *(*side.data32).add(i) + *(*side.data32.add(1)).add(i);
+            *(*aux.data32).add(i) = 9.0;
+            *(*aux.data32.add(1)).add(i) = 9.0;
+        }
+        0
+    }
+
+    #[test]
+    fn mono_main_ports_and_extra_ports_are_served() {
+        let mut plugin = fake_plugin();
+        plugin.process = Some(sidechain_process);
+        let mut ports = AudioPorts::new(vec![1, 2], vec![1, 2], 8).unwrap();
+        for _ in 0..2 {
+            let (mut l, mut r) = ([1.0f32, 0.5, 0.0, -1.0], [0.0f32, 0.5, 1.0, -1.0]);
+            unsafe { run(&mut ports, &plugin, &mut l, &mut r) }.unwrap();
+            assert_eq!(l, [0.5, 0.5, 0.5, -1.0], "(L+R)/2 in, silent sidechain");
+            assert_eq!(r, l, "mono out on both sides");
+        }
+    }
+
+    #[test]
+    fn layouts_that_cannot_be_served_are_rejected() {
+        assert!(AudioPorts::new(vec![2], vec![], 8).is_err(), "no output port");
+        assert!(AudioPorts::new(vec![2], vec![6], 8).is_err(), "surround main out");
+        let e = AudioPorts::new(vec![4, 2], vec![2], 8).err().unwrap().to_string();
+        assert!(e.contains("4 in / 2 out"), "{e}");
+        assert!(AudioPorts::new(vec![], vec![2], 8).is_ok(), "no input port (generator)");
+        assert!(AudioPorts::new(vec![2, 8], vec![2, 8], 8).is_ok(), "extra ports of any width");
+    }
+
+    type Seen = (u32, u32, f64, i64, u32, f64, i64);
+    static SEEN: parking_lot::Mutex<Option<Seen>> = parking_lot::Mutex::new(None);
+    unsafe extern "C" fn inspect_process(_: *const ClapPlugin, p: *const ClapProcess) -> i32 {
+        let p = &*p;
+        let events = &*p.in_events;
+        let count = events.size.unwrap()(events);
+        let ev = &*(events.get.unwrap()(events, 0) as *const ClapEventParamValue);
+        assert!(events.get.unwrap()(events, count).is_null());
+        let t = &*p.transport;
+        *SEEN.lock() = Some((count, ev.param_id, ev.value, p.steady_time, t.flags, t.tempo, t.song_pos_beats));
+        0
+    }
+
+    #[test]
+    fn parameter_edits_and_the_transport_reach_process() {
+        let mut plugin = fake_plugin();
+        plugin.process = Some(inspect_process);
+        let mut ports = AudioPorts::stereo(8);
+        let events = vec![param_value_event(42, 0.75)];
+        assert_eq!((events[0].header.size, events[0].header.type_, events[0].note_id), (56, 5, -1));
+        let transport = transport_event(96_000, 48_000.0);
+        assert_eq!((transport.header.size, transport.header.type_), (104, 9));
+        assert_eq!((transport.song_pos_seconds, transport.bar_start, transport.bar_number), (2 << 31, 4 << 31, 1));
+        let (mut l, mut r) = ([0.0f32; 4], [0.0f32; 4]);
+        unsafe { ports.process(&plugin, &mut l, &mut r, 96_000, &transport, &input_events(&events)) }.unwrap();
+        // 31: tempo, beats, seconds, time signature valid + playing. 4 beats = 2 s at 120 BPM.
+        assert_eq!(*SEEN.lock(), Some((1, 42, 0.75, 96_000, 31, 120.0, 4 << 31)));
+    }
+
+    unsafe extern "C" fn faulting_process(_: *const ClapPlugin, _: *const ClapProcess) -> i32 {
+        std::ptr::write_volatile(std::hint::black_box(8usize) as *mut u32, 1);
+        0
+    }
+
+    #[cfg(all(target_os = "windows", target_env = "msvc"))]
+    #[test]
+    fn an_access_violation_in_process_is_returned_not_fatal() {
+        let mut plugin = fake_plugin();
+        plugin.process = Some(faulting_process);
+        let mut ports = AudioPorts::stereo(8);
+        let (mut l, mut r) = ([0.5f32; 4], [0.5f32; 4]);
+        assert_eq!(unsafe { run(&mut ports, &plugin, &mut l, &mut r) }, Err(0xC000_0005));
+    }
+
+    unsafe extern "C" fn two_ports(_: *const ClapPlugin, is_input: bool) -> u32 { if is_input { 2 } else { 1 } }
+    unsafe extern "C" fn port_info(_: *const ClapPlugin, index: u32, is_input: bool, info: *mut ClapAudioPortInfo) -> bool {
+        (*info).channel_count = if is_input && index == 0 { 1 } else { 2 };
+        true
+    }
+
+    #[test]
+    fn port_channel_counts_are_read_from_the_extension() {
+        let plugin = fake_plugin();
+        let ext = ClapPluginAudioPorts { count: Some(two_ports), get: Some(port_info) };
+        unsafe {
+            assert_eq!(query_ports(&plugin, &ext, true), [1, 2]);
+            assert_eq!(query_ports(&plugin, &ext, false), [2]);
+        }
+    }
+
+    unsafe extern "C" fn three_params(_: *const ClapPlugin) -> u32 { 3 }
+    unsafe extern "C" fn param_info(_: *const ClapPlugin, index: u32, info: *mut ClapParamInfo) -> bool {
+        let info = &mut *info;
+        info.id = 100 + index;
+        info.flags = [0, CLAP_PARAM_IS_HIDDEN, CLAP_PARAM_IS_STEPPED][index as usize];
+        for (d, s) in info.name.iter_mut().zip(b"Gain\0") { *d = *s as c_char; }
+        (info.min_value, info.max_value, info.default_value) = (-24.0, 24.0, 0.0);
+        true
+    }
+    unsafe extern "C" fn param_value(_: *const ClapPlugin, id: u32, out: *mut f64) -> bool {
+        *out = id as f64 - 100.0;
+        true
+    }
+
+    unsafe extern "C" fn param_text(_: *const ClapPlugin, id: u32, value: f64, out: *mut c_char, capacity: u32) -> bool {
+        let text = format!("{value:.1} dB\0");
+        if id == 100 || text.len() > capacity as usize {
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(text.as_ptr() as *const c_char, out, text.len());
+        true
+    }
+
+    #[test]
+    fn parameters_are_listed_with_their_plain_range_value_text_and_steps() {
+        let plugin = fake_plugin();
+        let ext = ClapPluginParams {
+            count: Some(three_params), get_info: Some(param_info), get_value: Some(param_value),
+            value_to_text: Some(param_text), _text_to_value: std::ptr::null(), _flush: std::ptr::null(),
+        };
+        let (p, e) = (&plugin as *const ClapPlugin as usize, &ext as *const ClapPluginParams as usize);
+        let params = unsafe { ClapProcessor::read_parameters(p, e) };
+        assert_eq!(params.iter().map(|v| (v.param.id, v.param.name.as_str(), v.param.value, v.param.min, v.param.max)).collect::<Vec<_>>(),
+            [(100, "Gain", 0.0, -24.0, 24.0), (102, "Gain", 2.0, -24.0, 24.0)], "hidden parameter skipped");
+        assert_eq!(params.iter().map(|v| (v.text.as_str(), v.steps)).collect::<Vec<_>>(),
+            [("", 0), ("2.0 dB", 48)], "no text when the plugin refuses; whole steps when stepped");
+        assert_eq!(unsafe { ClapProcessor::param_text(p, e, 102, -6.0) }, "-6.0 dB");
+        let no_text = ClapPluginParams { value_to_text: None, ..ext };
+        assert_eq!(unsafe { ClapProcessor::param_text(p, &no_text as *const ClapPluginParams as usize, 102, -6.0) }, "");
     }
 
     #[test]

@@ -6,19 +6,22 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::{c_void, CStr, CString};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use parking_lot::Mutex;
 use vst3::Steinberg::Vst::IAttributeList_::AttrID;
+use vst3::Steinberg::Vst::RestartFlags_::{kLatencyChanged, kParamValuesChanged};
 use vst3::Steinberg::Vst::{
-    IAttributeList, IAttributeListTrait, IComponentHandler, IComponentHandlerTrait,
+    Event, IAttributeList, IAttributeListTrait, IComponentHandler, IComponentHandler2,
+    IComponentHandler2Trait, IComponentHandlerTrait, IEventList, IEventListTrait,
     IHostApplication, IHostApplicationTrait, IMessage, IMessageTrait, IParamValueQueue,
     IParamValueQueueTrait, IParameterChanges, IParameterChangesTrait, ParamID, ParamValue,
     String128, TChar,
 };
 use vst3::Steinberg::{
     int32, int64, kInvalidArgument, kNoInterface, kResultFalse, kResultOk, tresult, uint32,
-    FIDString, FUnknown, TUID,
+    FIDString, FUnknown, TBool, TUID,
 };
 use vst3::{Class, ComPtr, ComWrapper, Interface};
 
@@ -228,8 +231,17 @@ pub const PENDING_CAPACITY: usize = 256;
 pub struct PendingParams(Arc<Mutex<Vec<(u32, f64)>>>);
 
 impl PendingParams {
+    /// With its full capacity up front, for a queue the audio thread pushes
+    /// to ([`Self::try_push_all`]): it then never allocates.
+    pub fn preallocated() -> Self {
+        Self(Arc::new(Mutex::new(Vec::with_capacity(PENDING_CAPACITY))))
+    }
+
     pub fn push(&self, id: u32, value: f64) {
-        let mut pending = self.0.lock();
+        Self::push_into(&mut self.0.lock(), id, value);
+    }
+
+    fn push_into(pending: &mut Vec<(u32, f64)>, id: u32, value: f64) {
         if let Some(e) = pending.iter_mut().find(|e| e.0 == id) {
             e.1 = value;
             return;
@@ -238,6 +250,17 @@ impl PendingParams {
             pending.remove(0);
         }
         pending.push((id, value));
+    }
+
+    /// Audio-thread side of a [`Self::preallocated`] queue: never blocks (a
+    /// contended lock drops this block's values — the next block's replace
+    /// them anyway) and never allocates.
+    pub fn try_push_all(&self, values: impl Iterator<Item = (u32, f64)>) {
+        if let Some(mut pending) = self.0.try_lock() {
+            for (id, value) in values {
+                Self::push_into(&mut pending, id, value);
+            }
+        }
     }
 
     /// Audio-thread side: never blocks — a contended lock just leaves the
@@ -263,16 +286,18 @@ impl PendingParams {
 /// the audio.
 pub struct HostComponentHandler {
     pending: PendingParams,
+    /// `restartComponent` flags the host has not acted on yet.
+    restart: Arc<AtomicU32>,
 }
 
 impl HostComponentHandler {
-    pub fn new(pending: PendingParams) -> Self {
-        Self { pending }
+    pub fn new(pending: PendingParams, restart: Arc<AtomicU32>) -> Self {
+        Self { pending, restart }
     }
 }
 
 impl Class for HostComponentHandler {
-    type Interfaces = (IComponentHandler,);
+    type Interfaces = (IComponentHandler, IComponentHandler2);
 }
 
 #[allow(non_snake_case)]
@@ -293,9 +318,72 @@ impl IComponentHandlerTrait for HostComponentHandler {
         kResultOk
     }
 
+    /// Acted on: `kParamValuesChanged` (a preset loaded inside the plugin
+    /// changes its state without any endEdit → autosave) and
+    /// `kLatencyChanged` (left in `restart` for the instance to re-read the
+    /// latency). The other flags are only logged.
+    // ponytail: the latency is re-read without the setActive(0/1) cycle the
+    // spec asks for — enough for the readout, which is all the serial chain
+    // uses it for; do the cycle under the processor mutex if a plugin
+    // reports a stale value without it.
     unsafe fn restartComponent(&self, flags: int32) -> tresult {
-        log::debug!("VST3 plugin requested restartComponent(flags={flags:#x}); not supported");
+        log::debug!("VST3 plugin requested restartComponent(flags={flags:#x})");
+        if flags & kParamValuesChanged != 0 {
+            crate::core::autosave::request_plugin_chain_autosave();
+        }
+        self.restart.fetch_or((flags & kLatencyChanged) as u32, Ordering::AcqRel);
         kResultOk
+    }
+}
+
+#[allow(non_snake_case)]
+impl IComponentHandler2Trait for HostComponentHandler {
+    /// State that is not a parameter changed (a loaded file, an A/B slot…).
+    unsafe fn setDirty(&self, state: TBool) -> tresult {
+        if state != 0 {
+            crate::core::autosave::request_plugin_chain_autosave();
+        }
+        kResultOk
+    }
+
+    unsafe fn requestOpenEditor(&self, _name: FIDString) -> tresult {
+        kResultFalse
+    }
+
+    unsafe fn startGroupEdit(&self) -> tresult {
+        kResultOk
+    }
+
+    unsafe fn finishGroupEdit(&self) -> tresult {
+        kResultOk
+    }
+}
+
+/// `true` once per `kLatencyChanged` request (clears it).
+pub fn take_latency_changed(restart: &AtomicU32) -> bool {
+    restart.fetch_and(!(kLatencyChanged as u32), Ordering::AcqRel) & kLatencyChanged as u32 != 0
+}
+
+/// The empty `IEventList` handed to `process()`: the host has no MIDI, but
+/// a plugin with an event bus may read its input events without a null check.
+pub struct HostEventList;
+
+impl Class for HostEventList {
+    type Interfaces = (IEventList,);
+}
+
+#[allow(non_snake_case)]
+impl IEventListTrait for HostEventList {
+    unsafe fn getEventCount(&self) -> int32 {
+        0
+    }
+
+    unsafe fn getEvent(&self, _index: int32, _e: *mut Event) -> tresult {
+        kResultFalse
+    }
+
+    unsafe fn addEvent(&self, _e: *mut Event) -> tresult {
+        kResultFalse
     }
 }
 
@@ -332,8 +420,14 @@ impl IParamValueQueueTrait for HostParamValueQueue {
         kResultOk
     }
 
-    unsafe fn addPoint(&self, _sampleOffset: int32, _value: ParamValue, _index: *mut int32) -> tresult {
-        kResultFalse // input changes are read-only for the plugin
+    /// Output queues: the plugin's last point of the block is the value
+    /// kept. (Nothing calls this on an input queue.)
+    unsafe fn addPoint(&self, _sampleOffset: int32, value: ParamValue, index: *mut int32) -> tresult {
+        self.value.set(value);
+        if let Some(index) = index.as_mut() {
+            *index = 0;
+        }
+        kResultOk
     }
 }
 
@@ -341,6 +435,8 @@ struct ParamChangesImpl {
     queues: Vec<ComWrapper<HostParamValueQueue>>,
     queue_ptrs: Vec<ComPtr<IParamValueQueue>>,
     count: Cell<usize>,
+    /// `ProcessData::outputParameterChanges`: the plugin adds the queues.
+    output: bool,
 }
 
 unsafe impl Send for ParamChangesImpl {}
@@ -363,8 +459,22 @@ impl IParameterChangesTrait for ParamChangesImpl {
         }
     }
 
-    unsafe fn addParameterData(&self, _id: *const ParamID, _index: *mut int32) -> *mut IParamValueQueue {
-        std::ptr::null_mut()
+    unsafe fn addParameterData(&self, id: *const ParamID, index: *mut int32) -> *mut IParamValueQueue {
+        let (true, Some(&id)) = (self.output, id.as_ref()) else { return std::ptr::null_mut() };
+        let count = self.count.get();
+        let i = match self.queues[..count].iter().position(|q| q.id.get() == id) {
+            Some(i) => i,
+            None if count < CAPACITY => {
+                self.queues[count].id.set(id);
+                self.count.set(count + 1);
+                count
+            }
+            None => return std::ptr::null_mut(), // full: the rest wait a block
+        };
+        if let Some(index) = index.as_mut() {
+            *index = i as int32;
+        }
+        self.queue_ptrs[i].as_ptr()
     }
 }
 
@@ -380,6 +490,17 @@ unsafe impl Send for HostParameterChanges {}
 
 impl HostParameterChanges {
     pub fn new() -> Self {
+        Self::with_direction(false)
+    }
+
+    /// For `ProcessData::outputParameterChanges` (meters and other values
+    /// the processor reports back): the plugin fills it during `process()`,
+    /// the host reads it with [`Self::values`] and clears it.
+    pub fn new_output() -> Self {
+        Self::with_direction(true)
+    }
+
+    fn with_direction(output: bool) -> Self {
         let queues: Vec<_> = (0..CAPACITY)
             .map(|_| ComWrapper::new(HostParamValueQueue { id: Cell::new(0), value: Cell::new(0.0) }))
             .collect();
@@ -387,7 +508,7 @@ impl HostParameterChanges {
             .iter()
             .map(|q| q.to_com_ptr::<IParamValueQueue>().expect("IParamValueQueue"))
             .collect();
-        let inner = ComWrapper::new(ParamChangesImpl { queues, queue_ptrs, count: Cell::new(0) });
+        let inner = ComWrapper::new(ParamChangesImpl { queues, queue_ptrs, count: Cell::new(0), output });
         let ptr = inner.to_com_ptr::<IParameterChanges>().expect("IParameterChanges");
         Self { inner, ptr }
     }
@@ -413,6 +534,11 @@ impl HostParameterChanges {
 
     pub fn is_empty(&self) -> bool {
         self.inner.count.get() == 0
+    }
+
+    /// The (id, value) pairs currently held.
+    pub fn values(&self) -> impl Iterator<Item = (u32, f64)> + '_ {
+        self.inner.queues[..self.inner.count.get()].iter().map(|q| (q.id.get(), q.value.get()))
     }
 
     pub fn clear(&self) {
@@ -447,7 +573,8 @@ mod tests {
     #[test]
     fn performed_edits_reach_the_pending_queue() {
         let pending = PendingParams::default();
-        let handler = ComWrapper::new(HostComponentHandler::new(pending.clone()));
+        let restart = Arc::new(AtomicU32::new(0));
+        let handler = ComWrapper::new(HostComponentHandler::new(pending.clone(), restart.clone()));
         let h: ComPtr<IComponentHandler> = handler.to_com_ptr().unwrap();
         unsafe {
             h.beginEdit(7);
@@ -455,6 +582,34 @@ mod tests {
             h.endEdit(7);
         }
         assert_eq!(pending.take_all(), vec![(7, 0.25)]);
+
+        // A latency change is remembered until taken, once.
+        unsafe { h.restartComponent(kLatencyChanged | kParamValuesChanged) };
+        assert!(take_latency_changed(&restart));
+        assert!(!take_latency_changed(&restart));
+    }
+
+    #[test]
+    fn output_changes_collect_what_the_plugin_adds() {
+        let out = HostParameterChanges::new_output();
+        let ptr: ComPtr<IParameterChanges> = out.com_ptr();
+        unsafe {
+            for (id, value) in [(5u32, 0.1), (9, 0.2), (5, 0.3)] {
+                let mut index = -1;
+                let q = ComRef::<IParamValueQueue>::from_raw(ptr.addParameterData(&id, &mut index)).unwrap();
+                assert_eq!(q.addPoint(0, value, &mut index), kResultOk);
+            }
+        }
+        assert_eq!(out.values().collect::<Vec<_>>(), vec![(5, 0.3), (9, 0.2)], "one queue per id, last point wins");
+
+        // The audio thread hands them over without growing the queue.
+        let pending = PendingParams::preallocated();
+        pending.try_push_all(out.values());
+        assert_eq!(pending.take_all(), vec![(5, 0.3), (9, 0.2)]);
+
+        // An input list refuses new queues.
+        let input = HostParameterChanges::new();
+        assert!(unsafe { input.com_ptr().addParameterData(&5, std::ptr::null_mut()) }.is_null());
     }
 
     #[test]

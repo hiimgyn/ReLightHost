@@ -7,12 +7,14 @@ import {
   Download,
   ExternalLink,
   Sliders,
+  Keyboard,
 } from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
 import { getVersion } from '@tauri-apps/api/app';
 import { APP_AUTHOR, APP_GITHUB_URL, APP_NAME } from '../../lib/appInfo';
 import { openExternalUrl } from '../../lib/tauri';
 import { useTranslation } from '../../i18n';
+import ControlSettings from './ControlSettings';
 
 const { Text, Paragraph } = Typography;
 
@@ -384,6 +386,16 @@ export default function AppSettings({ isOpen, onClose }: AppSettingsProps) {
         </Space>
       ),
       children: generalTab,
+    },
+    {
+      key: 'control',
+      label: (
+        <Space size={6}>
+          <Keyboard size={14} />
+          <span>{t('control.tab')}</span>
+        </Space>
+      ),
+      children: <ControlSettings isOpen={isOpen} />,
     },
     {
       key: 'about',

@@ -10,7 +10,7 @@ use crate::audio::types::{AudioStatus, AudioConfig};
 use crate::audio::device::AudioDevice;
 use crate::audio::vu_meter::VUMeter;
 use crate::audio::backend::{asio, wasapi};
-use crate::audio::mixer::{MixerState, StereoFrame};
+use crate::audio::mixer::{LegInfo, MixerState, StereoFrame};
 
 /// One side of a monitoring session's INPUT leg, in the "bridged" case
 /// (every case except full-duplex same-ASIO-device).
@@ -140,6 +140,16 @@ struct MonitoringStreams {
 }
 
 impl MonitoringStreams {
+    /// Whether an ASIO driver serves any leg (see `AudioManager::housekeeping`).
+    fn has_asio(&self) -> bool {
+        matches!(
+            self.backend,
+            ActiveBackend::AsioDuplex(_)
+                | ActiveBackend::Bridged { input: BridgedInput::Asio(_), .. }
+                | ActiveBackend::Bridged { output: Some(BridgedOutput::Asio(_)), .. }
+        )
+    }
+
     /// Tears down every stream. Calls `backend::asio::stop()` explicitly on
     /// any ASIO-backed leg rather than relying on `Drop` — required by
     /// `AsioDuplexStream`'s documented contract (see `backend/asio.rs`):
@@ -191,13 +201,15 @@ pub struct AudioManager {
     /// Serializes concurrent config changes (device/sample-rate/buffer-size)
     /// to prevent interleaved stop/start cycles from leaving monitoring undefined.
     config_lock: Mutex<()>,
-    /// Cumulative ring-buffer underrun counter (resets on stream restart —
-    /// see `toggle_monitoring`). Shared via `build_mixer_state` into
-    /// `MixerState::underrun_count`, and incremented by the real-time
-    /// consumer loops that drain a ring buffer into the mixer's output
-    /// stage (`backend::asio::start_output_only`, `backend::wasapi::start_render`)
-    /// whenever `try_pop()` misses.
+    /// Glitch counters, in frames, reset on every stream start. Underruns: the
+    /// bridge ring could not feed the output leg. Overruns: a capture leg (or
+    /// the virtual mirror) found its ring full. Trimmed: a backlog too large
+    /// to resample away was dropped (see `drift`).
     underrun_count: Arc<AtomicU64>,
+    overrun_count: Arc<AtomicU64>,
+    trimmed_frames: Arc<AtomicU64>,
+    /// Last ASIO callback count seen by `housekeeping`, and when it changed.
+    asio_watch: Mutex<(u64, Instant)>,
     /// Whether the active WASAPI leg (see `get_status`) negotiated exclusive
     /// mode. Updated only at `toggle_monitoring` time.
     exclusive_mode_active: Arc<RwLock<bool>>,
@@ -220,6 +232,26 @@ pub struct AudioManager {
     missing_leg: AtomicBool,
     /// Last automatic reconnect attempt after a device loss.
     last_reconnect: Mutex<Option<Instant>>,
+    /// Set by Windows when endpoints change (see `wasapi::watch_devices`).
+    device_events: Arc<wasapi::DeviceEvents>,
+    /// Use the Windows default device in place of the configured WASAPI
+    /// one, and move with it (AppConfig::follow_default_input/_output).
+    follow_default_input: AtomicBool,
+    follow_default_output: AtomicBool,
+    /// What the running stream opened; empty when not monitoring.
+    running_legs: Mutex<RunningLegs>,
+}
+
+/// The WASAPI endpoints a running stream holds, and the devices it was
+/// started for.
+#[derive(Default)]
+struct RunningLegs {
+    /// Raw endpoint id of the capture leg (`None`: ASIO input).
+    input: Option<String>,
+    /// Raw endpoint ids of the monitor and virtual render legs.
+    outputs: Vec<String>,
+    /// Input/output ids `effective_config` named when the stream started.
+    followed: (Option<String>, Option<String>),
 }
 
 impl AudioManager {
@@ -236,6 +268,9 @@ impl AudioManager {
             dsp_load_u32:     Arc::new(AtomicU32::new(0)),
             config_lock:      Mutex::new(()),
             underrun_count:   Arc::new(AtomicU64::new(0)),
+            overrun_count:    Arc::new(AtomicU64::new(0)),
+            trimmed_frames:   Arc::new(AtomicU64::new(0)),
+            asio_watch:       Mutex::new((0, Instant::now())),
             exclusive_mode_active: Arc::new(RwLock::new(false)),
             wasapi_fallback_reason: Arc::new(RwLock::new(None)),
             effective_rate:   AtomicU32::new(0),
@@ -244,7 +279,36 @@ impl AudioManager {
             output_failed:    Arc::new(AtomicBool::new(false)),
             missing_leg:      AtomicBool::new(false),
             last_reconnect:   Mutex::new(None),
+            device_events:    Arc::new(wasapi::DeviceEvents::default()),
+            follow_default_input:  AtomicBool::new(false),
+            follow_default_output: AtomicBool::new(false),
+            running_legs:     Mutex::new(RunningLegs::default()),
         }
+    }
+
+    /// The flags Windows sets when endpoints change; handed to
+    /// `wasapi::watch_devices` by the housekeeping thread.
+    pub fn device_events(&self) -> Arc<wasapi::DeviceEvents> {
+        Arc::clone(&self.device_events)
+    }
+
+    /// Takes effect the next time monitoring starts.
+    pub fn set_follow_default(&self, input: bool, output: bool) {
+        self.follow_default_input.store(input, Ordering::Relaxed);
+        self.follow_default_output.store(output, Ordering::Relaxed);
+    }
+
+    /// The configuration a stream is started with: the saved one, with a
+    /// followed leg's device replaced by the current Windows default.
+    fn effective_config(&self) -> AudioConfig {
+        let mut config = self.config.read().clone();
+        if self.follow_default_input.load(Ordering::Relaxed) {
+            config.input_device_id = followed(config.input_device_id, AudioDevice::default_input_device_id);
+        }
+        if self.follow_default_output.load(Ordering::Relaxed) {
+            config.output_device_id = followed(config.output_device_id, AudioDevice::default_output_device_id);
+        }
+        config
     }
 
     /// Builds a fresh `MixerState` sharing this manager's process/VU/mute/
@@ -260,9 +324,17 @@ impl AudioManager {
             dsp_load_u32: Arc::clone(&self.dsp_load_u32),
             output_is_asio,
             underrun_count: Arc::clone(&self.underrun_count),
+            overrun_count: Arc::clone(&self.overrun_count),
+            trimmed_frames: Arc::clone(&self.trimmed_frames),
             // Only output legs run a mixer stage.
             stream_failed: Arc::clone(&self.output_failed),
         }
+    }
+
+    fn reset_glitch_counters(&self) {
+        self.underrun_count.store(0, Ordering::Relaxed);
+        self.overrun_count.store(0, Ordering::Relaxed);
+        self.trimmed_frames.store(0, Ordering::Relaxed);
     }
 
     /// Register the plugin-chain callback.
@@ -344,6 +416,7 @@ impl AudioManager {
             self.stream_failed.store(false, Ordering::Relaxed);
             self.output_failed.store(false, Ordering::Relaxed);
             self.missing_leg.store(false, Ordering::Relaxed);
+            *self.running_legs.lock().unwrap_or_else(|e| e.into_inner()) = RunningLegs::default();
             {
                 let mut status = self.status.write();
                 status.is_monitoring = false;
@@ -369,7 +442,11 @@ impl AudioManager {
             return Ok(());
         }
 
-        let config = self.config.read().clone();
+        let config = self.effective_config();
+        let mut legs = RunningLegs {
+            followed: (config.input_device_id.clone(), config.output_device_id.clone()),
+            ..Default::default()
+        };
         let exclusive = self.wasapi_exclusive.load(Ordering::Relaxed);
         // "None (No Input)" means no input, not the default mic.
         if config.input_device_id.is_none() {
@@ -448,10 +525,14 @@ impl AudioManager {
             (config.buffer_size as usize).max(4096) * 8
         };
 
-        self.underrun_count.store(0, Ordering::Relaxed);
+        self.reset_glitch_counters();
         self.stream_failed.store(false, Ordering::Relaxed);
         self.output_failed.store(false, Ordering::Relaxed);
         let mut missing_leg = false;
+        // What each started leg actually got, for the latency readout.
+        let input_leg: Option<LegInfo>;
+        let mut output_leg: Option<LegInfo> = None;
+        let mut asio_buffer: Option<u32> = None;
 
         // -----------------------------------------------------------------
         // Virtual/monitor output mirror (e.g. VB-Audio Virtual Cable).
@@ -543,6 +624,9 @@ impl AudioManager {
                 mixer_state,
                 virt_producer,
             ).map_err(|e| anyhow::anyhow!("Failed to start ASIO full-duplex stream: {e}"))?;
+            input_leg = stream.input;
+            output_leg = stream.output;
+            asio_buffer = stream.output.map(|leg| leg.buffer_frames);
             asio_guard = Some(AsioGuard(Some(stream)));
             PendingBackend::AsioDuplex
         } else {
@@ -590,6 +674,8 @@ impl AudioManager {
                     let out_chans = channel_span(config.output_channel_offset, out_channels);
                     match asio::start_output_only(name, out_chans, Some(config.buffer_size as i32), rate as f64, consumer, mixer_state, virt_producer) {
                         Ok(stream) => {
+                            output_leg = stream.output;
+                            asio_buffer = stream.output.map(|leg| leg.buffer_frames);
                             asio_guard = Some(AsioGuard(Some(stream)));
                             Some(PendingBridgedOutput::Asio)
                         }
@@ -602,8 +688,10 @@ impl AudioManager {
                 Some(ref id) => {
                     let raw = id.strip_prefix("out_").unwrap_or(id.as_str());
                     match wasapi::start_render(raw, config.buffer_size, rate, exclusive, consumer, mixer_state, virt_producer) {
-                        Ok((stream, result)) => {
+                        Ok((stream, result, info)) => {
+                            output_leg = Some(info);
                             output_wasapi_result = Some(result);
+                            legs.outputs.push(raw.to_string());
                             Some(PendingBridgedOutput::Wasapi(stream))
                         }
                         Err(e) => {
@@ -627,20 +715,21 @@ impl AudioManager {
                 let in_channels = asio_devices.iter()
                     .find(|d| d.name == name).map(|d| d.input_channels).unwrap_or(2);
                 let in_chans = channel_span(config.input_channel_offset, in_channels);
-                let stream = asio::start_input_only(name, in_chans, Some(config.buffer_size as i32), rate as f64, producer)
+                let stream = asio::start_input_only(name, in_chans, Some(config.buffer_size as i32), rate as f64, producer, Arc::clone(&self.overrun_count))
                     .map_err(|e| anyhow::anyhow!("Failed to start ASIO input '{name}': {e}"))?;
+                input_leg = stream.input;
+                asio_buffer = stream.input.map(|leg| leg.buffer_frames);
                 asio_guard = Some(AsioGuard(Some(stream)));
                 PendingBridgedInput::Asio
             } else {
                 let raw = input_id.strip_prefix("in_").unwrap_or(&input_id);
-                let (stream, result) = wasapi::start_capture(raw, config.buffer_size, rate, exclusive, producer, Arc::clone(&self.stream_failed))
+                let (stream, result, info) = wasapi::start_capture(raw, config.buffer_size, rate, exclusive, producer, Arc::clone(&self.stream_failed), Arc::clone(&self.overrun_count))
                     .map_err(|e| anyhow::anyhow!("Failed to start WASAPI input '{raw}': {e}"))?;
+                input_leg = Some(info);
                 input_wasapi_result = Some(result);
+                legs.input = Some(raw.to_string());
                 PendingBridgedInput::Wasapi(stream)
             };
-            // The output leg was pulling from an empty ring until now.
-            self.underrun_count.store(0, Ordering::Relaxed);
-
             PendingBackend::Bridged { input, output }
         };
 
@@ -676,12 +765,19 @@ impl AudioManager {
                     // fields above; this second pass's underruns shouldn't
                     // smear the real one's count.
                     underrun_count: Arc::new(AtomicU64::new(0)),
+                    overrun_count: Arc::new(AtomicU64::new(0)),
+                    trimmed_frames: Arc::new(AtomicU64::new(0)),
                     // A lost mirror device is a non-fatal leg loss.
                     stream_failed: Arc::clone(&self.output_failed),
                 }),
             };
             match wasapi::start_render(&id, config.buffer_size, rate, false, consumer, mixer, None) {
-                Ok((stream, _result)) => Some(stream),
+                Ok((stream, _result, info)) => {
+                    // With no monitor leg this is the output being heard.
+                    output_leg = output_leg.or(Some(info));
+                    legs.outputs.push(id);
+                    Some(stream)
+                }
                 Err(e) => {
                     log::warn!("{} Failed to start virtual output stream: {e}; continuing without it", crate::core::threading::thread_prefix("audio/monitor"));
                     None
@@ -737,19 +833,36 @@ impl AudioManager {
         let has_virt = virtual_output.is_some();
         self.missing_leg.store(missing_leg, Ordering::Relaxed);
         *monitoring_guard = Some(MonitoringStreams { backend, virtual_output });
+        *self.running_legs.lock().unwrap_or_else(|e| e.into_inner()) = legs;
         self.effective_rate.store(rate, Ordering::Relaxed);
+        // Output legs were pulling from an empty ring, and the mirror ring
+        // had no reader, until every leg was up.
+        self.reset_glitch_counters();
+        *self.asio_watch.lock().unwrap_or_else(|e| e.into_inner()) = (asio::heartbeat(), Instant::now());
+        // A single ASIO callback has no ring between input and output.
+        let cushion = if same_asio_device { 0 } else { crate::audio::drift::cushion_frames(rate) };
+        let buffer_size = asio_buffer
+            .or(output_leg.map(|leg| leg.buffer_frames))
+            .or(input_leg.map(|leg| leg.buffer_frames))
+            .unwrap_or(config.buffer_size);
         {
             let mut status = self.status.write();
             status.is_monitoring = true;
             status.stream_error = None;
             status.sample_rate = rate;
-            status.latency_ms = (config.buffer_size as f32 / rate as f32) * 1000.0;
+            status.buffer_size = buffer_size;
+            status.latency_ms = latency_ms(
+                input_leg.map_or(config.buffer_size, |leg| leg.latency_frames),
+                cushion,
+                output_leg.map_or(0, |leg| leg.latency_frames),
+                rate,
+            );
         }
         log::info!(
             "{} Input monitoring started ({}Hz, {} samples{})",
             crate::core::threading::thread_prefix("audio/monitor"),
             rate,
-            config.buffer_size,
+            buffer_size,
             if has_virt { " + hardware out" } else { "" },
         );
         Ok(())
@@ -764,10 +877,11 @@ impl AudioManager {
     /// the input (after a loss) or, with `legs`, the monitor and virtual
     /// outputs (after one was absent). An automatic restart never falls back
     /// to the system default (see `start_monitoring`), so this only keeps it
-    /// from restarting before the device is back. ASIO legs never report a
-    /// loss, so ASIO ids don't gate this.
+    /// from restarting before the device is back. An ASIO device can't be
+    /// probed without loading its driver, so ASIO ids don't gate this: the
+    /// restart itself is the probe.
     fn configured_devices_present(&self, legs: bool) -> bool {
-        let config = self.config.read().clone();
+        let config = self.effective_config();
         let present = |id: Option<&str>, find: fn(&str, &[asio::AsioDeviceInfo]) -> Option<String>| match id {
             Some(id) if !id.starts_with("asio_") => find(id, &[]).is_some(),
             _ => true,
@@ -815,12 +929,46 @@ impl AudioManager {
     pub fn housekeeping(&self) -> bool {
         let running = self.status.read().is_monitoring;
         let prefix = crate::core::threading::thread_prefix("audio/monitor");
+        // Windows reported an endpoint change (and woke this tick): don't
+        // sit out the 3 s retry gate, and don't wait for a stream thread to
+        // find out by itself that its device is gone.
+        if self.device_events.changed.swap(false, Ordering::AcqRel) {
+            *self.last_reconnect.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            if running {
+                self.flag_lost_legs();
+            }
+        }
+        // "Follow Windows default": the default moved off what this stream
+        // was started for. Before the loss handling below — unplugging the
+        // default device is both at once, and following wins.
+        if self.device_events.default_changed.swap(false, Ordering::AcqRel) && running && self.followed_default_moved() {
+            log::info!("{prefix} Windows default device changed — restarting on it");
+            return self.restart();
+        }
         // ASIO driver asked for a reset (buffer size / rate changed in its
         // own panel): rebuild the stream so audio recovers without a manual
         // restart.
         if running && asio::take_reset_request() {
             log::warn!("{prefix} ASIO driver requested a reset — restarting the stream");
             return self.restart();
+        }
+        // ASIO has no error callback for a lost device: its callbacks just
+        // stop. Treat ~2 s without one like a failed WASAPI input.
+        let has_asio = running
+            && self.monitoring.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|m| m.has_asio());
+        if has_asio {
+            let (beat, now) = (asio::heartbeat(), Instant::now());
+            let mut watch = self.asio_watch.lock().unwrap_or_else(|e| e.into_inner());
+            if asio_stalled(beat, *watch, now) {
+                drop(watch);
+                log::warn!("{prefix} ASIO driver stopped calling back — stopping monitoring");
+                let _ = self.toggle_monitoring(false);
+                self.mark_lost();
+                return false;
+            }
+            if beat != watch.0 {
+                *watch = (beat, now);
+            }
         }
         if self.stream_failed.swap(false, Ordering::AcqRel) {
             log::warn!("{prefix} Input device failed — stopping monitoring");
@@ -865,6 +1013,29 @@ impl AudioManager {
         }
     }
 
+    /// Raises the stream-thread failure flags for running WASAPI legs whose
+    /// endpoint is no longer active, so the loss is handled this tick.
+    fn flag_lost_legs(&self) {
+        let active: Vec<String> = wasapi::list_wasapi_devices().into_iter().map(|d| d.id).collect();
+        let legs = self.running_legs.lock().unwrap_or_else(|e| e.into_inner());
+        let (input_lost, output_lost) = lost_legs(legs.input.as_deref(), &legs.outputs, &active);
+        if input_lost {
+            self.stream_failed.store(true, Ordering::Release);
+        }
+        if output_lost {
+            self.output_failed.store(true, Ordering::Release);
+        }
+    }
+
+    /// Whether a followed leg would now open a different device than the
+    /// one the running stream was started for. Always false with both
+    /// "follow" settings off.
+    fn followed_default_moved(&self) -> bool {
+        let config = self.effective_config();
+        let legs = self.running_legs.lock().unwrap_or_else(|e| e.into_inner());
+        (config.input_device_id, config.output_device_id) != legs.followed
+    }
+
     /// Stops and restarts the stream without default-device fallback. On
     /// failure nothing runs; reported as a loss, which the reconnect retries.
     fn restart(&self) -> bool {
@@ -893,9 +1064,14 @@ impl AudioManager {
         status.is_muted = self.muted.load(Ordering::Relaxed);
         status.loopback_enabled = self.loopback_enabled.load(Ordering::Relaxed);
         status.underrun_count = self.underrun_count.load(Ordering::Relaxed);
+        status.overrun_count = self.overrun_count.load(Ordering::Relaxed);
+        status.trimmed_frames = self.trimmed_frames.load(Ordering::Relaxed);
         status.vst3_settling = crate::plugins::processor::vst3::is_vst3_settling();
         status.exclusive_mode_active = *self.exclusive_mode_active.read();
         status.wasapi_fallback_reason = self.wasapi_fallback_reason.read().clone();
+        if status.is_monitoring {
+            (status.momentary_lufs, status.short_term_lufs) = self.vu_meter.loudness.get();
+        }
         status
     }
 
@@ -1032,6 +1208,19 @@ fn retry_due(last_attempt: Option<Instant>, now: Instant) -> bool {
     last_attempt.map_or(true, |t| now.duration_since(t) >= std::time::Duration::from_secs(3))
 }
 
+/// A running ASIO stream is stalled when its callback count has not moved
+/// from `seen.0` since `seen.1`, two seconds or more ago.
+fn asio_stalled(beat: u64, seen: (u64, Instant), now: Instant) -> bool {
+    beat == seen.0 && now.duration_since(seen.1) >= std::time::Duration::from_secs(2)
+}
+
+/// Device-to-device delay of the stream, without plugins: what the input leg
+/// buffers, the cushion kept in the ring between the legs, and what the
+/// output leg buffers — all in frames at `rate`.
+fn latency_ms(input_frames: u32, cushion_frames: u32, output_frames: u32, rate: u32) -> f32 {
+    (input_frames + cushion_frames + output_frames) as f32 / rate.max(1) as f32 * 1000.0
+}
+
 /// The device a leg opens: the configured one if present. A configured one
 /// that is gone falls back to the system default only with `fallback` (a
 /// manual start). `None` configured means none — never the default.
@@ -1042,6 +1231,28 @@ fn resolve_device(
     fallback: bool,
 ) -> Option<String> {
     configured.and_then(|id| find(id).or_else(|| if fallback { default() } else { None }))
+}
+
+/// With "follow Windows default" on, a configured WASAPI device stands for
+/// whatever the default is now. "None" stays none, an ASIO device stays, and
+/// with no default at all the configured device stays.
+fn followed(configured: Option<String>, default: impl FnOnce() -> Option<String>) -> Option<String> {
+    match configured {
+        Some(id) if !id.starts_with("asio_") => default().or(Some(id)),
+        other => other,
+    }
+}
+
+/// Which running WASAPI legs (`input`, any of `outputs`) are missing from
+/// the `active` endpoint ids. An empty `active` list means the enumeration
+/// itself failed, not that everything is gone: nothing is flagged then, and
+/// the stream threads' own detection still applies.
+fn lost_legs(input: Option<&str>, outputs: &[String], active: &[String]) -> (bool, bool) {
+    if active.is_empty() {
+        return (false, false);
+    }
+    let gone = |id: &str| !active.iter().any(|a| a == id);
+    (input.is_some_and(gone), outputs.iter().any(|id| gone(id)))
 }
 
 /// Device channels a leg uses: the pair at `offset`, clamped to what the
@@ -1070,6 +1281,24 @@ mod tests {
         assert!(should_try_reconnect(true, false, None, t0));
         assert!(!should_try_reconnect(true, false, Some(t0), t0 + std::time::Duration::from_secs(1)));
         assert!(should_try_reconnect(true, false, Some(t0), t0 + std::time::Duration::from_secs(3)));
+    }
+
+    #[test]
+    fn an_asio_stream_is_stalled_after_two_seconds_without_a_callback() {
+        let t0 = Instant::now();
+        let secs = std::time::Duration::from_secs;
+        assert!(!asio_stalled(7, (7, t0), t0 + secs(1)), "one quiet tick is not a loss");
+        assert!(asio_stalled(7, (7, t0), t0 + secs(2)));
+        assert!(!asio_stalled(8, (7, t0), t0 + secs(60)), "callbacks ran, however late the tick");
+    }
+
+    #[test]
+    fn latency_is_input_plus_cushion_plus_output() {
+        // WASAPI 10 ms capture period → 4 ms cushion → 22 ms endpoint buffer.
+        assert_eq!(latency_ms(480, 192, 1056, 48_000), 36.0);
+        // Single ASIO device: no ring.
+        assert_eq!(latency_ms(256, 0, 256, 48_000), 512.0 / 48.0);
+        assert_eq!(latency_ms(0, 0, 0, 0), 0.0, "no division by zero");
     }
 
     #[test]
@@ -1119,6 +1348,62 @@ mod tests {
         assert_eq!(resolve_device(Some("here"), found, default, false), Some("in_here".into()));
         assert_eq!(resolve_device(Some("gone"), found, default, true), Some("in_default".into()));
         assert_eq!(resolve_device(Some("gone"), found, default, false), None, "auto restart never moves devices");
+    }
+
+    #[test]
+    fn following_the_default_replaces_only_a_configured_wasapi_device() {
+        let default = || Some("in_default".to_string());
+        assert_eq!(followed(Some("in_mic".into()), default), Some("in_default".into()));
+        assert_eq!(followed(None, default), None, "None (No Input) is not the default mic");
+        assert_eq!(followed(Some("asio_Driver".into()), default), Some("asio_Driver".into()));
+        assert_eq!(followed(Some("in_mic".into()), || None), Some("in_mic".into()), "no default: keep the configured one");
+    }
+
+    #[test]
+    fn a_stream_started_with_follow_off_never_sees_the_default_move() {
+        let am = AudioManager::new();
+        am.config.write().input_device_id = Some("in_mic".into());
+        am.running_legs.lock().unwrap().followed = (Some("in_mic".into()), None);
+        assert!(!am.followed_default_moved());
+        am.running_legs.lock().unwrap().followed = (Some("in_other".into()), None);
+        assert!(am.followed_default_moved(), "started for a different device than the config now names");
+    }
+
+    #[test]
+    fn only_running_legs_missing_from_the_endpoint_list_are_lost() {
+        let active = ["mic".to_string(), "speakers".to_string()];
+        let outs = |ids: &[&str]| ids.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(lost_legs(Some("mic"), &outs(&["speakers"]), &active), (false, false));
+        assert_eq!(lost_legs(Some("usb-mic"), &outs(&["speakers"]), &active), (true, false));
+        assert_eq!(lost_legs(Some("mic"), &outs(&["speakers", "cable"]), &active), (false, true));
+        assert_eq!(lost_legs(None, &[], &active), (false, false), "ASIO-only stream: nothing to lose here");
+        assert_eq!(lost_legs(Some("mic"), &outs(&["speakers"]), &[]), (false, false), "failed enumeration is not a loss");
+    }
+
+    #[test]
+    fn an_endpoint_change_is_consumed_and_lifts_the_retry_gate() {
+        let am = AudioManager::new();
+        am.mark_lost();
+        assert!(am.last_reconnect.lock().unwrap().is_some());
+        am.device_events.changed.store(true, Ordering::Relaxed);
+        am.device_events.default_changed.store(true, Ordering::Relaxed);
+        // No input configured: the reconnect it now attempts at once finds
+        // nothing to start, without touching a device.
+        assert!(!am.housekeeping());
+        assert!(!am.device_events.changed.load(Ordering::Relaxed));
+        assert!(!am.device_events.default_changed.load(Ordering::Relaxed));
+        let attempted = am.last_reconnect.lock().unwrap().expect("a reconnect was attempted");
+        assert!(attempted.elapsed() < std::time::Duration::from_secs(1), "attempted now, not 3 s after the loss");
+    }
+
+    #[test]
+    fn loudness_is_reported_only_while_monitoring() {
+        let am = AudioManager::new();
+        let tone: Vec<f32> = (0..48_000).map(|n| if n % 48 < 24 { 0.5 } else { -0.5 }).collect();
+        am.vu_meter.loudness.update(&tone, &tone, 48_000.0);
+        assert_eq!(am.get_status().momentary_lufs, crate::audio::loudness::LUFS_FLOOR, "stale value of a stopped stream");
+        am.status.write().is_monitoring = true;
+        assert!(am.get_status().momentary_lufs > -20.0);
     }
 
     #[test]

@@ -1,5 +1,7 @@
 //! API shared by the host and the add-on crates.
 
+pub mod dsp;
+pub mod resample;
 pub mod rt;
 #[cfg(windows)]
 pub mod mmcss;

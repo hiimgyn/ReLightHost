@@ -47,6 +47,7 @@ jobs:
           node scripts/check-drop-target.ts
           node scripts/check-addon-ui.ts
           node addons/voice/ui/bode.check.ts
+          node src/components/layout/tapTempo.check.ts
 
       # tauri::generate_context! embeds ../dist, so it must exist for cargo.
       - name: Build frontend
@@ -61,3 +62,21 @@ jobs:
       - name: Unit tests
         working-directory: src-tauri
         run: cargo test --workspace --lib -- --skip enum_tests --skip mmcss
+
+      # The golden renders (addons/golden/*.f32) are #[ignore]d because they
+      # were written as a local gate for the add-ons refactor, not because
+      # they need hardware. Compressor, voice and RNNoise are compared at the
+      # tests' own 1e-6.
+      - name: Golden renders
+        working-directory: src-tauri
+        run: cargo test -p ReLightHost --lib -- --ignored golden_
+
+      # DeepFilterNet runs on tract, which picks its kernels by the CPU's
+      # features, so its output is only bit-stable on one CPU type: on the
+      # runner it is compared at 1e-3 (-60 dBFS) — still far below a wrong
+      # delay, gain or mix. Locally the default 1e-6 applies.
+      - name: Golden render (DeepFilterNet)
+        working-directory: src-tauri
+        env:
+          GOLDEN_TOL: "1e-3"
+        run: cargo test -p relight-addon-deep-filter --lib -- --ignored golden_

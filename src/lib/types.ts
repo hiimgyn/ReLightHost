@@ -7,10 +7,17 @@ export interface AudioStatus {
   buffer_size: number;
   cpu_usage: number;
   latency_ms: number;
+  /** Glitch counters, in frames, since monitoring last started. */
+  underrun_count?: number;
+  overrun_count?: number;
+  trimmed_frames?: number;
   /** Set when the running device failed and monitoring was stopped. */
   stream_error?: string | null;
   /** Delay the plugin chain adds on top of latency_ms. */
   plugin_latency_ms?: number;
+  /** Output loudness over the last 400 ms / 3 s, in LUFS; -70 = silence. */
+  momentary_lufs?: number;
+  short_term_lufs?: number;
 }
 
 export interface AudioConfig {
@@ -56,6 +63,10 @@ export interface PluginParameter {
   min: number;
   max: number;
   default: number;
+  /** Generic parameter panel only: the plugin's own text for the value, its unit, and its step count (0 = continuous). */
+  text?: string;
+  unit?: string;
+  steps?: number;
 }
 
 /** Result of closing several plugin GUIs at once (see `close_plugins`). */
@@ -79,6 +90,14 @@ export interface PluginInstanceInfo {
   /** True while the native GUI window is open */
   gui_open: boolean;
   sub_index?: number;
+  /** Wet share of the slot's output in percent (100 = plugin only). */
+  mix?: number;
+  /** Output trim in dB. */
+  gain_db?: number;
+  /** A/B: the B slot is the live one. */
+  ab_b?: boolean;
+  /** Hosted in its own process: its crashes cannot take the app down. */
+  isolated?: boolean;
 }
 
 export interface SystemStats {
@@ -115,4 +134,52 @@ export interface VUChannel {
 export interface VUData {
   left: VUChannel;
   right: VUChannel;
+  /** Output loudness over the last 400 ms / 3 s, in LUFS; -70 = silence. */
+  momentary_lufs?: number;
+  short_term_lufs?: number;
+}
+
+// Control Types (global hotkeys + MIDI control input)
+export type ControlAction = 'toggle_mute' | 'toggle_loopback' | 'toggle_chain_bypass' | 'reload_audio' | 'toggle_window';
+
+/** A chain slot that survives restarts: plugin file + which copy of it (0 = first in chain order). */
+export interface PluginSlot {
+  path: string;
+  sub_index: number;
+  occurrence: number;
+}
+
+export interface MidiTrigger {
+  kind: 'cc' | 'note' | 'program';
+  /** 0-based. */
+  channel: number;
+  number: number;
+}
+
+export type MidiTarget =
+  | { type: 'mute' }
+  | { type: 'chain_bypass' }
+  | { type: 'plugin_bypass'; slot: PluginSlot; toggle: boolean }
+  | { type: 'plugin_param'; slot: PluginSlot; param_id: number; param_name: string };
+
+export interface MidiMapping {
+  trigger: MidiTrigger;
+  target: MidiTarget;
+}
+
+export interface MidiStatus {
+  state: 'off' | 'connected' | 'missing' | 'error';
+  connected: string[];
+  error: string | null;
+}
+
+export interface ControlSettings {
+  hotkeys: Partial<Record<ControlAction, string>>;
+  /** Saved hotkeys that could not be registered, with the reason. */
+  hotkey_errors: Partial<Record<ControlAction, string>>;
+  /** null = off, '*' = every device, else a device name. */
+  midi_input: string | null;
+  midi_status: MidiStatus;
+  midi_mappings: MidiMapping[];
+  midi_learning: boolean;
 }

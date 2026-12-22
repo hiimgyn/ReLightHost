@@ -18,7 +18,7 @@
 #[cfg(target_os = "windows")]
 pub mod win {
     use anyhow::{anyhow, Result};
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::ptr;
     use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
     use std::sync::Arc;
@@ -31,6 +31,7 @@ pub mod win {
         ViewRect,
     };
     use vst3::Steinberg::Vst::{IEditController, IEditControllerTrait};
+    use crate::plugins::processor::vst3_host::{PendingParams, PENDING_CAPACITY};
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
@@ -78,7 +79,11 @@ pub mod win {
         view: ComPtr<IPlugView>,
         frame: ComWrapper<HostPlugFrame>,
         /// Kept until the view is released: the view belongs to it.
-        _controller: ComPtr<IEditController>,
+        controller: ComPtr<IEditController>,
+        /// Values the processor reported (meters, gain reduction…): the
+        /// host passes them on to the controller, on REPORT_TIMER.
+        reported: PendingParams,
+        report_scratch: RefCell<Vec<(u32, f64)>>,
         attached: Cell<bool>,
         closed: Cell<bool>,
         gui_flag: Arc<AtomicBool>,
@@ -91,13 +96,17 @@ pub mod win {
             if self.closed.replace(true) {
                 return;
             }
-            self.frame.hwnd.store(0, Ordering::Release);
+            KillTimer(self.frame.hwnd.swap(0, Ordering::AcqRel) as HWND, REPORT_TIMER);
             self.view.setFrame(ptr::null_mut());
             if self.attached.replace(false) {
                 self.view.removed();
             }
         }
     }
+
+    /// Timer that hands the processor's reported values to the controller.
+    const REPORT_TIMER: usize = 1;
+    const REPORT_INTERVAL_MS: u32 = 33;
 
     unsafe fn editor<'a>(hwnd: HWND) -> Option<&'a Editor> {
         (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Editor).as_ref()
@@ -109,6 +118,7 @@ pub mod win {
     /// returns once it is up. The window owns it from then on.
     pub fn open_gui_window(
         controller: &ComPtr<IEditController>,
+        reported: PendingParams,
         plugin_name: &str,
         gui_flag: Arc<AtomicBool>,
         gui_hwnd: Arc<AtomicIsize>,
@@ -117,12 +127,13 @@ pub mod win {
         let name = plugin_name.to_string();
         crate::core::host_thread::run_blocking(move || {
             let controller = controller.into_inner();
-            unsafe { open(&controller, &name, gui_flag, gui_hwnd) }
+            unsafe { open(&controller, reported, &name, gui_flag, gui_hwnd) }
         })
     }
 
     unsafe fn open(
         controller: &ComPtr<IEditController>,
+        reported: PendingParams,
         name: &str,
         gui_flag: Arc<AtomicBool>,
         gui_hwnd: Arc<AtomicIsize>,
@@ -156,7 +167,9 @@ pub mod win {
         let ed = Box::new(Editor {
             view: view.clone(),
             frame,
-            _controller: controller.clone(),
+            controller: controller.clone(),
+            reported,
+            report_scratch: RefCell::new(Vec::with_capacity(PENDING_CAPACITY)),
             attached: Cell::new(false),
             closed: Cell::new(false),
             gui_flag,
@@ -174,7 +187,10 @@ pub mod win {
         // Looked up again: the plugin may have pumped messages inside
         // attached() (e.g. a licence dialog) and the window closed meanwhile.
         match editor(hwnd) {
-            Some(ed) if res == kResultOk => ed.attached.set(true),
+            Some(ed) if res == kResultOk => {
+                ed.attached.set(true);
+                SetTimer(hwnd, REPORT_TIMER, REPORT_INTERVAL_MS, None);
+            }
             Some(_) => {
                 DestroyWindow(hwnd);
                 return Err(anyhow!("'{}' refused to attach its editor ({:#x})", name, res));
@@ -240,6 +256,39 @@ pub mod win {
                     }
                 }
                 0
+            }
+            WM_TIMER if wparam == REPORT_TIMER => {
+                if let Some(ed) = editor(hwnd) {
+                    // try_borrow: setParamNormalized may pump messages.
+                    if let Ok(mut values) = ed.report_scratch.try_borrow_mut() {
+                        values.clear();
+                        ed.reported.try_drain_into(&mut values);
+                        for &(id, value) in values.iter() {
+                            ed.controller.setParamNormalized(id, value);
+                        }
+                    }
+                }
+                0
+            }
+            WM_SIZING => {
+                // Let the view correct the size being dragged to (fixed
+                // aspect ratio, minimum size…) before the window takes it.
+                if let Some(ed) = editor(hwnd) {
+                    let wr = &mut *(lparam as *mut RECT);
+                    let (mut cur, mut client): (RECT, RECT) = (std::mem::zeroed(), std::mem::zeroed());
+                    GetWindowRect(hwnd, &mut cur);
+                    GetClientRect(hwnd, &mut client);
+                    let (frame_w, frame_h) = ((cur.right - cur.left) - client.right, (cur.bottom - cur.top) - client.bottom);
+                    let mut r = ViewRect { left: 0, top: 0, right: wr.right - wr.left - frame_w, bottom: wr.bottom - wr.top - frame_h };
+                    if ed.attached.get() && ed.view.checkSizeConstraint(&mut r) == kResultOk {
+                        let (w, h) = ((r.right - r.left).max(1) + frame_w, (r.bottom - r.top).max(1) + frame_h);
+                        // Keep the edge opposite the one being dragged in place.
+                        let edge = wparam as u32;
+                        if matches!(edge, WMSZ_LEFT | WMSZ_TOPLEFT | WMSZ_BOTTOMLEFT) { wr.left = wr.right - w } else { wr.right = wr.left + w }
+                        if matches!(edge, WMSZ_TOP | WMSZ_TOPLEFT | WMSZ_TOPRIGHT) { wr.top = wr.bottom - h } else { wr.bottom = wr.top + h }
+                    }
+                }
+                1
             }
             WM_DPICHANGED => {
                 // Moved to a monitor with another scale: tell the view, take
@@ -350,6 +399,7 @@ pub mod win {
 
     pub fn open_gui_window(
         _controller: &ComPtr<IEditController>,
+        _reported: crate::plugins::processor::vst3_host::PendingParams,
         plugin_name: &str,
         _gui_flag: Arc<AtomicBool>,
         _gui_hwnd: Arc<AtomicIsize>,

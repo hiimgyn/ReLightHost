@@ -47,7 +47,10 @@ fn write_mode() -> bool {
     std::env::var("GOLDEN_WRITE").is_ok_and(|v| v == "1")
 }
 
-/// Write (GOLDEN_WRITE=1) or compare (max |diff| <= 1e-6) one rendered case.
+/// Write (GOLDEN_WRITE=1) or compare one rendered case: max |diff| <= 1e-6,
+/// or GOLDEN_TOL if set — for a machine other than the one the render was
+/// made on (tract picks its kernels by CPU features, so the model's output
+/// is only bit-stable on one CPU type).
 pub(crate) fn check_or_write(case: &str, out: &[f32]) {
     let path = golden_dir().join(format!("{case}.f32"));
     if write_mode() {
@@ -59,7 +62,8 @@ pub(crate) fn check_or_write(case: &str, out: &[f32]) {
     let want: Vec<f32> = bytes.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
     assert_eq!(want.len(), out.len(), "{case}: length");
     let max = want.iter().zip(out).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
-    assert!(max <= 1e-6, "{case}: max diff {max}");
+    let tol = std::env::var("GOLDEN_TOL").ok().and_then(|v| v.parse().ok()).unwrap_or(1e-6f32);
+    assert!(max <= tol, "{case}: max diff {max}");
 }
 
 pub(crate) const CUSTOM_DEEP: &[(u32, f32)] = &[(0, 18.0), (1, 0.1), (2, 0.7), (3, 2.0)];

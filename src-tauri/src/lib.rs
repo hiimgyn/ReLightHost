@@ -6,6 +6,7 @@ mod domain;
 pub mod core;
 mod commands;
 mod bootstrap;
+mod control;
 
 use parking_lot::RwLock;
 use std::sync::Arc;
@@ -97,6 +98,12 @@ pub fn run_scan_helper_if_requested() -> bool {
     plugins::core::scanner::scan_one_cli(&std::env::args().collect::<Vec<_>>())
 }
 
+/// Sandboxed-plugin child (see plugins::sandbox): hosts one plugin and
+/// never returns. `false` for a normal app start.
+pub fn run_sandbox_child_if_requested() -> bool {
+    plugins::sandbox::run_child_if_requested(&std::env::args().collect::<Vec<_>>())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     #[cfg(target_os = "windows")]
@@ -174,8 +181,17 @@ pub fn run() {
         }))
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .manage(app_state)
-        .setup(bootstrap::setup)
+        .setup(|app| {
+            bootstrap::setup(app)?;
+            // Isolated plugins' child processes log next to the app's own log.
+            if let Ok(dir) = app.path().app_log_dir() {
+                plugins::sandbox::set_log_dir(dir);
+            }
+            control::init(app.handle());
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             commands::audio::start_audio,
             commands::audio::stop_audio,
@@ -193,6 +209,8 @@ pub fn run() {
             commands::audio::set_muted,
             commands::audio::set_loopback,
             commands::audio::get_vu_data,
+            commands::audio::get_tempo,
+            commands::audio::set_tempo,
             commands::plugin::scan_plugins,
             commands::plugin::load_plugin,
             commands::plugin::remove_plugin,
@@ -222,7 +240,19 @@ pub fn run() {
             commands::config::set_parallel_vst3_loading,
             commands::config::get_wasapi_exclusive,
             commands::config::set_wasapi_exclusive,
+            commands::config::get_follow_default_device,
+            commands::config::set_follow_default_device,
             commands::plugin::get_plugin_parameters,
+            commands::plugin::set_plugin_parameter_text,
+            commands::plugin::set_plugin_output,
+            commands::plugin::list_plugin_presets,
+            commands::plugin::save_plugin_preset,
+            commands::plugin::load_plugin_preset,
+            commands::plugin::rename_plugin_preset,
+            commands::plugin::delete_plugin_preset,
+            commands::plugin::plugin_ab,
+            commands::plugin::import_vstpreset,
+            commands::plugin::set_plugin_isolated,
             commands::system::open_external_url,
             commands::system::quit_app,
             commands::session::restore_session,
@@ -234,6 +264,12 @@ pub fn run() {
             commands::session::delete_preset,
             commands::system::check_for_update,
             commands::system::install_update,
+            commands::control::get_control_settings,
+            commands::control::set_hotkey,
+            commands::control::list_midi_inputs,
+            commands::control::set_midi_input,
+            commands::control::midi_learn,
+            commands::control::remove_midi_mapping,
         ])
         .build(tauri::generate_context!())
         .map(|app| {

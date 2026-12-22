@@ -12,6 +12,13 @@ function toDb(v: number) {
   return Math.min(MAX_DB, Math.max(20 * Math.log10(v), MIN_DB));
 }
 
+/** Backend floor (silence / nothing running): shown as a dash. */
+const LUFS_FLOOR = -70;
+
+function formatLufs(v: number | undefined) {
+  return v === undefined || v <= LUFS_FLOOR ? '  –  ' : v.toFixed(1).padStart(5, ' ');
+}
+
 function toFrac(db: number) {
   return Math.min(1, Math.max(0, (db - MIN_DB) / (MAX_DB - MIN_DB)));
 }
@@ -149,6 +156,16 @@ export function VUMeter({ updateInterval = 160, isDark = true }: { updateInterva
       {/* R channel */}
       <span style={labelCss}>R</span>
       <HBar peak={vu.right.peak} rms={vu.right.rms} peak_hold={vu.right.peak_hold} clip={clipR} isDark={isDark} />
+
+      {/* Loudness: momentary (400 ms) and short-term (3 s) */}
+      <span
+        style={{
+          ...labelCss, width: 'auto', letterSpacing: 0.3, textTransform: 'none',
+          fontFamily: 'monospace', fontSize: 9, whiteSpace: 'pre',
+        }}
+      >
+        M {formatLufs(vu.momentary_lufs)} · S {formatLufs(vu.short_term_lufs)} LUFS
+      </span>
     </div>
   );
 }

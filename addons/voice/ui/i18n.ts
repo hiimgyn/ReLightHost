@@ -25,9 +25,14 @@ const en = {
     ceilingRight: '0 dB (unity / safety)',
     responseTitle: 'Frequency Response (20 Hz — 20 kHz)',
     saturationActive: 'Saturation Active',
-    subtitle: '4-Stage Vocal Processing: 3-Band EQ • Saturation • Stereo Doubler • Peak Limiter',
+    subtitle: 'Vocal Processing: High-pass • Gate • 3-Band EQ • De-esser • Saturation • Stereo Doubler • Lookahead Limiter',
     badge: 'VOCAL CHANNEL',
     warmthHeader: 'Warmth, Width & Dynamics',
+    highPass: 'High-pass',
+    deEss: 'De-ess (5–9 kHz)',
+    gate: 'Gate',
+    gateRange: 'Gate Range',
+    off: 'Off',
   },
 };
 
@@ -58,9 +63,14 @@ export const vi: { [S in keyof typeof en]: { [K in keyof (typeof en)[S]]: string
     ceilingRight: '0 dB (an toàn)',
     responseTitle: 'Đáp tuyến tần số (20 Hz — 20 kHz)',
     saturationActive: 'Bão hòa đang bật',
-    subtitle: 'Xử lý giọng 4 tầng: EQ 3 băng tần • Bão hòa • Nhân đôi stereo • Giới hạn đỉnh',
+    subtitle: 'Xử lý giọng: Lọc trầm • Cổng nhiễu • EQ 3 băng tần • Giảm âm xì • Bão hòa • Nhân đôi stereo • Giới hạn đỉnh (lookahead)',
     badge: 'KÊNH GIỌNG',
     warmthHeader: 'Độ ấm, độ rộng & động lực',
+    highPass: 'Lọc trầm (High-pass)',
+    deEss: 'Giảm âm xì (De-ess 5–9 kHz)',
+    gate: 'Cổng nhiễu (Gate)',
+    gateRange: 'Độ giảm cổng (Range)',
+    off: 'Tắt',
   },
 };
 

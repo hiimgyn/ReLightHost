@@ -1,11 +1,27 @@
 import React, { useRef, useEffect, useCallback } from 'react';
 import { useThemeStore } from '../../ui-common/host';
 
+/** Static curve of addons/compressor/src/lib.rs: output dB for an input dB, before makeup. */
+export function staticOutputDb(x: number, threshold: number, ratio: number, knee: number): number {
+  const halfKnee = knee / 2;
+  if (knee > 0 && x > threshold - halfKnee && x < threshold + halfKnee) {
+    // Quadratic soft knee
+    const delta = x - threshold + halfKnee;
+    return x + ((1 / ratio - 1) * delta * delta) / (2 * knee);
+  }
+  if (x >= threshold + halfKnee) return threshold + (x - threshold) / ratio;
+  return x;
+}
+
+/** Auto makeup in dB: half the static gain reduction at 0 dBFS. */
+export const autoMakeupDb = (threshold: number, ratio: number, knee: number): number =>
+  -0.5 * staticOutputDb(0, threshold, ratio, knee);
+
 interface TransferCurveCanvasProps {
   threshold: number; // dB, e.g. -60 to 0
   ratio: number;     // e.g. 1 to 20
   knee: number;      // dB, e.g. 0 to 24
-  makeup: number;    // dB, e.g. 0 to 24
+  makeup: number;    // dB applied in total (manual + auto)
   liveInputDb?: number; // Live input level in dB (-60 to 0)
   liveGainReductionDb?: number; // Live GR in dB (0 to 24)
   onThresholdChange?: (val: number) => void;
@@ -26,19 +42,10 @@ export const TransferCurveCanvas: React.FC<TransferCurveCanvasProps> = ({
   const isDraggingRef = useRef<'threshold' | 'ratio' | null>(null);
 
   // Compute compressor static curve output in dB for given input dB
-  const computeOutputDb = useCallback((x: number) => {
-    let y = x;
-    const halfKnee = knee / 2;
-
-    if (knee > 0 && x > threshold - halfKnee && x < threshold + halfKnee) {
-      // Quadratic soft knee
-      const delta = x - threshold + halfKnee;
-      y = x + ((1 / ratio - 1) * delta * delta) / (2 * knee);
-    } else if (x >= threshold + halfKnee) {
-      y = threshold + (x - threshold) / ratio;
-    }
-    return y + makeup;
-  }, [threshold, ratio, knee, makeup]);
+  const computeOutputDb = useCallback(
+    (x: number) => staticOutputDb(x, threshold, ratio, knee) + makeup,
+    [threshold, ratio, knee, makeup],
+  );
 
   // Coordinate mapping (-60 dB to 0 dB)
   const MIN_DB = -60;

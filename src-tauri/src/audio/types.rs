@@ -12,6 +12,13 @@ pub struct AudioStatus {
     /// Cumulative count of ring-buffer underruns (input starved output).
     /// Resets to 0 when monitoring restarts.
     pub underrun_count: u64,
+    /// Frames dropped because a ring between two legs was full (the reading
+    /// side fell behind). Resets when monitoring restarts.
+    pub overrun_count: u64,
+    /// Frames dropped to cut a backlog too large to resample away (clock
+    /// drift is otherwise absorbed without dropping). Resets when monitoring
+    /// restarts.
+    pub trimmed_frames: u64,
     /// True while VST3 plugins are in their post-start settling window.
     /// Parameter changes during this period are ignored by the VST3 processor.
     pub vst3_settling: bool,
@@ -29,6 +36,10 @@ pub struct AudioStatus {
     /// Delay the plugin chain adds on top of `latency_ms` (filled in by the
     /// status command, which can see the chain).
     pub plugin_latency_ms: f32,
+    /// Output loudness over the last 400 ms / 3 s, in LUFS (BS.1770
+    /// K-weighted, ungated); -70 for silence or when nothing runs.
+    pub momentary_lufs: f32,
+    pub short_term_lufs: f32,
 }
 
 impl Default for AudioStatus {
@@ -44,11 +55,15 @@ impl Default for AudioStatus {
             cpu_usage: 0.0,
             latency_ms: (buffer_size as f32 / sample_rate as f32) * 1000.0,
             underrun_count: 0,
+            overrun_count: 0,
+            trimmed_frames: 0,
             vst3_settling: false,
             exclusive_mode_active: false,
             wasapi_fallback_reason: None,
             stream_error: None,
             plugin_latency_ms: 0.0,
+            momentary_lufs: crate::audio::loudness::LUFS_FLOOR,
+            short_term_lufs: crate::audio::loudness::LUFS_FLOOR,
         }
     }
 }

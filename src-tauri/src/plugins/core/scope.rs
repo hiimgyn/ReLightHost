@@ -37,18 +37,20 @@ impl Scope {
         }
     }
 
-    /// Runs `process` on the block and records its before/after levels.
-    pub fn around(&self, left: &mut [f32], right: &mut [f32], process: impl FnOnce(&mut [f32], &mut [f32])) {
-        let Some(mut scratch) = self.scratch.try_lock() else {
-            process(left, right);
-            return;
-        };
+    /// Runs `process(dry_l, dry_r, left, right)` on the block — the dry
+    /// slices are its pre-processing copy, for bypass crossfades (`process`
+    /// may delay them in place to line them up with the plugin's output) —
+    /// and records its before/after levels.
+    pub fn around(&self, left: &mut [f32], right: &mut [f32], process: impl FnOnce(&mut [f32], &mut [f32], &mut [f32], &mut [f32])) {
+        // Only the audio thread takes this lock, so it is never contended;
+        // if it ever were, the block passes through unprocessed.
+        let Some(mut scratch) = self.scratch.try_lock() else { return };
         let (pre_l, pre_r) = &mut *scratch;
         pre_l.clear();
         pre_l.extend_from_slice(left);
         pre_r.clear();
         pre_r.extend_from_slice(right);
-        process(left, right);
+        process(pre_l, pre_r, left, right);
         self.record(pre_l, pre_r, left, right);
     }
 

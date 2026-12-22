@@ -101,3 +101,32 @@ fn set_wasapi_exclusive_on_host(state: &AppState, enabled: bool) -> Result<(), S
     info!("Setting updated: wasapi_exclusive={enabled}");
     Ok(())
 }
+
+/// `[input, output]`: whether each leg uses the Windows default device.
+#[tauri::command]
+pub fn get_follow_default_device(state: tauri::State<AppState>) -> (bool, bool) {
+    state.config_manager.get_follow_default()
+}
+
+/// Restarts a running stream so the choice applies immediately.
+#[tauri::command]
+pub async fn set_follow_default_device(state: tauri::State<'_, AppState>, input: bool, output: bool) -> Result<(), String> {
+    let state = state.inner().clone();
+    crate::core::host_thread::run(move || set_follow_default_device_on_host(&state, input, output)).await
+}
+
+fn set_follow_default_device_on_host(state: &AppState, input: bool, output: bool) -> Result<(), String> {
+    state
+        .config_manager
+        .set_follow_default(input, output)
+        .map_err(|e| format!("Failed to save follow_default_device: {}", e))?;
+    let am = &state.audio_manager;
+    am.set_follow_default(input, output);
+    if am.get_status().is_monitoring {
+        am.toggle_monitoring(false).map_err(|e| e.to_string())?;
+        am.toggle_monitoring(true).map_err(|e| e.to_string())?;
+        crate::commands::audio::sync_chain_to_audio_rate(state);
+    }
+    info!("Setting updated: follow_default_device input={input} output={output}");
+    Ok(())
+}

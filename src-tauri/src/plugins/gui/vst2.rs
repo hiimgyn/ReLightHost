@@ -51,7 +51,7 @@ pub(crate) fn open_vst2_gui(
 
 #[cfg(target_os = "windows")]
 mod win {
-    use super::super::super::processor::vst2::EditorIdle;
+    use super::super::super::processor::vst2::EffectHandle;
     use super::RawPlugin;
     use anyhow::{anyhow, Result};
     use std::cell::Cell;
@@ -72,7 +72,8 @@ mod win {
     /// WM_NCDESTROY.
     struct Editor {
         plugin: Arc<Mutex<RawPlugin>>,
-        idle: EditorIdle,
+        /// Editor calls go through this, without the plugin mutex.
+        effect: EffectHandle,
         /// effEditClose already sent.
         closed: Cell<bool>,
         gui_flag: Arc<AtomicBool>,
@@ -85,8 +86,10 @@ mod win {
             if self.closed.replace(true) {
                 return;
             }
-            if let Ok(mut p) = self.plugin.lock() {
-                p.editor_close();
+            // Only the flag under the mutex; effEditClose itself can take a
+            // while and must not make the audio thread skip blocks.
+            if self.plugin.lock().map(|mut p| p.take_editor_open()).unwrap_or(false) {
+                self.effect.edit_close();
             }
         }
     }
@@ -102,34 +105,40 @@ mod win {
         gui_flag: Arc<AtomicBool>,
         gui_hwnd: Arc<AtomicIsize>,
     ) -> Result<()> {
-        // The plugin mutex is held only for these editor calls, not for the
-        // editor's lifetime: the audio thread try_locks it every block.
-        let mut guard = plugin.lock()
-            .map_err(|_| anyhow!("VST2 plugin mutex poisoned for '{}'", plugin_name))?;
-        if !guard.has_editor() {
-            return Err(anyhow!("'{}' has no VST2 editor", plugin_name));
-        }
-        let (mut width, mut height) = guard.editor_size();
+        // The plugin mutex is held only to take the handle and to record
+        // that the editor is open — never across an editor call: the audio
+        // thread try_locks it every block, and effEditOpen can take hundreds
+        // of ms (see `EffectHandle`).
+        let effect = {
+            let guard = plugin.lock()
+                .map_err(|_| anyhow!("VST2 plugin mutex poisoned for '{}'", plugin_name))?;
+            if !guard.has_editor() {
+                return Err(anyhow!("'{}' has no VST2 editor", plugin_name));
+            }
+            guard.handle()
+        };
+        let (mut width, mut height) = effect.editor_size();
         if width  <= 0 { width  = 640; }
         if height <= 0 { height = 480; }
 
         let hwnd = create_host_window(plugin_name, width, height)?;
         // The plugin creates a child window at (0, 0) inside hwnd.
-        if !guard.editor_open(hwnd) {
+        if !effect.edit_open(hwnd) {
             unsafe { DestroyWindow(hwnd); }
             return Err(anyhow!("'{}': VST2 effEditOpen returned false", plugin_name));
         }
         // The plugin may pump messages inside effEditOpen (a licence
         // dialog) and the window can be closed meanwhile.
         if unsafe { IsWindow(hwnd) } == 0 {
-            guard.editor_close();
+            effect.edit_close();
             return Err(anyhow!("'{}' editor was closed while opening", plugin_name));
         }
-        let idle = guard.editor_idle_handle();
+        if let Ok(mut guard) = plugin.lock() {
+            guard.set_editor_open();
+        }
 
         // Some plugins report the correct size only after open().
-        let (post_w, post_h) = guard.editor_size();
-        drop(guard);
+        let (post_w, post_h) = effect.editor_size();
         if post_w > 10 && post_h > 10 && (post_w != width || post_h != height) {
             let style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
             let mut wr = RECT { left: 0, top: 0, right: post_w, bottom: post_h };
@@ -149,7 +158,7 @@ mod win {
         // From here on the window owns the editor: closing it (WM_CLOSE, or
         // DestroyWindow → WM_NCDESTROY) closes the editor and clears the flags.
         gui_hwnd.store(hwnd as isize, Ordering::Release);
-        let ed = Box::new(Editor { plugin, idle, closed: Cell::new(false), gui_flag, gui_hwnd });
+        let ed = Box::new(Editor { plugin, effect, closed: Cell::new(false), gui_flag, gui_hwnd });
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(ed) as isize);
             ShowWindow(hwnd, SW_SHOW);
@@ -165,7 +174,7 @@ mod win {
             WM_TIMER if wparam == IDLE_TIMER => {
                 if let Some(ed) = editor(hwnd) {
                     if !ed.closed.get() {
-                        ed.idle.idle();
+                        ed.effect.idle();
                     }
                 }
                 0

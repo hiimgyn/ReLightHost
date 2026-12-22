@@ -21,6 +21,9 @@ pub struct CrashProtection {
     pub crash_count: usize,
     #[serde(skip)]
     pub last_crash_time: Option<Instant>,
+    /// A native fault (access violation, …) was caught inside the plugin.
+    /// Its state is undefined: never recovered, never reset, never called again.
+    pub native_fault: bool,
 }
 
 impl CrashProtection {
@@ -29,6 +32,7 @@ impl CrashProtection {
             status: PluginStatus::Ok,
             crash_count: 0,
             last_crash_time: None,
+            native_fault: false,
         }
     }
 
@@ -39,7 +43,16 @@ impl CrashProtection {
         self.last_crash_time = Some(Instant::now());
     }
 
+    /// A fault caught by [`guard_native`]: stays crashed for good.
+    pub fn mark_native_fault(&mut self, code: u32) {
+        self.native_fault = true;
+        self.mark_crashed(format!("native fault {code:#010X} inside the plugin; it stays bypassed, remove it and add it again"));
+    }
+
     pub fn reset(&mut self) {
+        if self.native_fault {
+            return;
+        }
         log::info!("✅ Plugin status reset");
         self.status = PluginStatus::Ok;
         // Keep crash_count for statistics
@@ -55,7 +68,7 @@ impl CrashProtection {
         // A configuration error (e.g. unsupported sample rate) is not a
         // transient crash — nothing to recover from until the plugin is
         // re-created under a working configuration.
-        if matches!(self.status, PluginStatus::Error(_)) {
+        if matches!(self.status, PluginStatus::Error(_)) || self.native_fault {
             return false;
         }
         // Do not enter an infinite crash loop for unstable plugins.
@@ -111,6 +124,38 @@ where
             Err(format!("Plugin panicked: {}", msg))
         }
     }
+}
+
+/// Runs `f` under a Windows SEH guard and returns the exception code of an
+/// access-violation-class fault raised inside it (see seh_guard.c for the
+/// list; breakpoints and stack overflow are not caught). `catch_unwind`
+/// above only sees Rust panics — a plugin DLL dereferencing a bad pointer
+/// is a structured exception, not a panic.
+///
+/// Costs no allocation and no per-call setup (x64 SEH is table-based).
+/// After an `Err` the plugin's state is undefined: never call it again.
+/// `f` must not panic and should hold nothing that needs dropping — the
+/// fault unwinds straight through it.
+#[cfg(all(windows, target_env = "msvc"))]
+pub fn guard_native<F: FnMut()>(f: &mut F) -> Result<(), u32> {
+    use std::ffi::c_void;
+    extern "C" {
+        fn relight_seh_call(f: unsafe extern "C" fn(*mut c_void), ctx: *mut c_void) -> u32;
+    }
+    unsafe extern "C" fn call<F: FnMut()>(ctx: *mut c_void) {
+        (*(ctx as *mut F))()
+    }
+    match unsafe { relight_seh_call(call::<F>, f as *mut F as *mut c_void) } {
+        0 => Ok(()),
+        code => Err(code),
+    }
+}
+
+/// No SEH off MSVC: the call runs unguarded.
+#[cfg(not(all(windows, target_env = "msvc")))]
+pub fn guard_native<F: FnMut()>(f: &mut F) -> Result<(), u32> {
+    f();
+    Ok(())
 }
 
 /// Shared crash protection state
@@ -183,6 +228,29 @@ mod tests {
         protection.last_crash_time = Some(Instant::now() - Duration::from_secs(3));
         assert!(protection.try_auto_recover());
         assert!(protection.is_healthy());
+    }
+
+    #[cfg(all(windows, target_env = "msvc"))]
+    #[test]
+    fn native_fault_inside_the_guard_is_an_error_not_a_dead_process() {
+        let mut ran = 0;
+        assert_eq!(guard_native(&mut || ran += 1), Ok(()));
+        assert_eq!(ran, 1);
+        // black_box: a write through a literal null is UB the compiler may fold away.
+        let bad = std::hint::black_box(8usize) as *mut u32;
+        let r = guard_native(&mut || unsafe { std::ptr::write_volatile(bad, 1) });
+        assert_eq!(r, Err(0xC000_0005), "EXCEPTION_ACCESS_VIOLATION");
+        assert_eq!(guard_native(&mut || ran += 1), Ok(()), "guard usable again");
+    }
+
+    #[test]
+    fn a_native_fault_is_never_recovered_or_reset() {
+        let mut p = CrashProtection::new();
+        p.mark_native_fault(0xC000_0005);
+        p.last_crash_time = Some(Instant::now() - Duration::from_secs(60));
+        assert!(!p.try_auto_recover());
+        p.reset();
+        assert!(matches!(p.status, PluginStatus::Crashed(_)));
     }
 
     #[test]

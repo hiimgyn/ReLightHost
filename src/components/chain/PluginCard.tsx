@@ -1,4 +1,4 @@
-import { Card, Button, Space, Tooltip, theme, message, Input } from 'antd';
+import { Card, Button, Space, Tooltip, theme, message, Input } from '../../ui';
 import {
   X,
   Power,
@@ -9,9 +9,8 @@ import {
   Sliders,
   Pencil,
   Check,
-  GripVertical,
   Maximize2,
-} from 'lucide-react';
+} from '../../icons';
 import { memo, useState } from 'react';
 import type { PluginInstanceInfo, PluginStatus } from '../../lib/types';
 import * as tauri from '../../lib/tauri';
@@ -33,9 +32,6 @@ interface PluginCardProps {
   onToggleBypass: (instanceId: string) => Promise<void> | void;
   onCrashStatusChanged?: () => Promise<void> | void;
   onLaunch?: (instanceId: string) => Promise<void> | void;
-  onDragHandlePointerDown?: (e: React.PointerEvent) => void;
-  onDragHandleKeyDown?: (e: React.KeyboardEvent) => void;
-  isDragging?: boolean;
 }
 
 function PluginCard({
@@ -46,9 +42,6 @@ function PluginCard({
   onToggleBypass,
   onCrashStatusChanged,
   onLaunch,
-  onDragHandlePointerDown,
-  onDragHandleKeyDown,
-  isDragging = false,
 }: PluginCardProps) {
   const { token } = theme.useToken();
   const { t } = useTranslation();
@@ -162,12 +155,10 @@ function PluginCard({
   const effectivePlugin = { ...plugin, gui_open: plugin.gui_open || showBuiltinGui };
   const {
     isCrashed,
-    isActive,
     statusKind,
     bypassButtonColor,
     bypassButtonBg,
     bypassButtonBorder,
-    color: statusDotColor,
   } = getPluginStatusPalette(effectivePlugin, crashStatus, token);
 
   const statusText = statusKind === 'crashed'
@@ -184,7 +175,7 @@ function PluginCard({
   const launchButtonProps = (() => {
     if (plugin.format === 'builtin') {
       return {
-        icon: <Sliders size={14} />,
+        icon: <Sliders size={14} style={{ color: token.colorAccentTeal }} />,
         label: t('card.settings'),
         tooltip: showBuiltinGui ? t('card.closeSettingsTooltip') : t('card.openSettingsTooltip'),
         onClick: () => setShowBuiltinGui((prev) => !prev),
@@ -207,7 +198,7 @@ function PluginCard({
       };
     }
     return {
-      icon: <Maximize2 size={14} />,
+      icon: <Maximize2 size={14} style={{ color: token.colorAccentSky }} />,
       label: t('card.launch'),
       tooltip: t('card.launchTooltip'),
       onClick: handleLaunch,
@@ -220,45 +211,28 @@ function PluginCard({
     <div
       className="rh-card-wrap rh-card-enter"
       data-bypassed={plugin.bypassed}
+      data-state={statusKind}
       style={{ width: '100%', height: '100%', position: 'relative' }}
     >
     <Card
       size="small"
       className="rh-plugin-card"
-      style={{
-        borderRadius: 12,
-        background: isCrashed
-          ? 'rgba(244, 63, 94, 0.12)'
-          : token.colorBgElevated,
-        display: 'flex',
-        flexDirection: 'column',
-        height: 158,
-        border: isCrashed
-          ? `1px solid rgba(244, 63, 94, 0.35)`
-          : isActive
-          ? `1px solid ${token.colorPrimary}44`
-          : `1px solid ${token.colorBorder}`,
-        boxShadow: isActive
-          ? `0 6px 20px -2px rgba(0, 0, 0, 0.4), 0 0 16px ${token.colorPrimary}18`
-          : '0 4px 16px rgba(0, 0, 0, 0.25)',
-        transition: 'border-color 180ms ease, box-shadow 180ms ease',
-      }}
-      styles={{ body: { padding: '12px 14px', display: 'flex', flexDirection: 'column', height: '100%' } }}
+      styles={{ body: { padding: '11px 9px 10px 12px', display: 'flex', flexDirection: 'column', height: '100%' } }}
     >
       <div style={{ width: '100%', display: 'flex', flexDirection: 'column', height: '100%', gap: 6 }}>
 
         {/* ── Name row ────────────────────────────────────────────── */}
-        <div style={{ display: 'flex', alignItems: 'flex-start', gap: 8, minHeight: 26 }}>
+        <div style={{ display: 'flex', alignItems: 'flex-start', gap: 5, minHeight: 26 }}>
           {isRenaming ? (
             <Input
               ref={renameInputRef}
               size="small"
               disabled={isControlLocked}
               value={editName}
-              onChange={e => setEditName(e.target.value)}
+              onChange={(e: React.ChangeEvent<HTMLInputElement>) => setEditName(e.target.value)}
               onPressEnter={confirmRename}
-              onKeyDown={e => e.key === 'Escape' && cancelRename()}
-              style={{ flex: 1, fontWeight: 600, fontSize: 14 }}
+              onKeyDown={(e: React.KeyboardEvent<HTMLInputElement>) => e.key === 'Escape' && cancelRename()}
+              style={{ flex: 1, fontWeight: 560, fontSize: 12 }}
               suffix={
                 <Space size={4}>
                   <Check
@@ -276,39 +250,11 @@ function PluginCard({
             />
           ) : (
             <>
-              {onDragHandlePointerDown && (
-                <Tooltip title={t('card.dragToReorder')}>
-                  <span
-                    role="button"
-                    tabIndex={0}
-                    aria-label={t('card.dragToReorder')}
-                    onPointerDown={onDragHandlePointerDown}
-                    onKeyDown={onDragHandleKeyDown}
-                    style={{
-                      touchAction: 'none',
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      width: 22,
-                      height: 22,
-                      borderRadius: 999,
-                      marginTop: 1,
-                      color: isDragging ? token.colorTextLightSolid : token.colorTextTertiary,
-                      background: isDragging ? token.colorPrimary : token.colorFillQuaternary,
-                      cursor: 'grab',
-                      flexShrink: 0,
-                      transition: 'all 160ms ease',
-                    }}
-                  >
-                    <GripVertical size={12} />
-                  </span>
-                </Tooltip>
-              )}
               <Tooltip title={plugin.name}>
                 <span style={{
                   fontWeight: 700,
-                  fontSize: 13.5,
-                  lineHeight: 1.2,
+                  fontSize: 12.5,
+                  lineHeight: 1.25,
                   color: token.colorText,
                   flex: 1,
                   minWidth: 0,
@@ -318,18 +264,18 @@ function PluginCard({
                   WebkitLineClamp: 2,
                   WebkitBoxOrient: 'vertical',
                   wordBreak: 'break-word',
-                  fontFamily: 'Inter, system-ui, sans-serif',
                 }}>
                   {plugin.name}
                 </span>
               </Tooltip>
-              <Space size={4} style={{ alignItems: 'flex-start', flexShrink: 0 }}>
+              <Space size={0} style={{ alignItems: 'flex-start', flexShrink: 0 }}>
                 {!isCrashed && <PluginSlotMenu plugin={plugin} disabled={isControlLocked} />}
                 {plugin.format !== 'builtin' && !isCrashed && (
                   <Tooltip title={t('card.parameters')}>
                     <Sliders
                       size={12}
-                      style={{ color: token.colorTextQuaternary, cursor: 'pointer', flexShrink: 0, marginTop: 2 }}
+                      className="rh-card-icon"
+                      style={{ color: token.colorAccentTeal, cursor: 'pointer', flexShrink: 0, marginTop: 2 }}
                       onClick={() => setShowParameters(true)}
                     />
                   </Tooltip>
@@ -337,14 +283,16 @@ function PluginCard({
                 <Tooltip title={t('card.rename')}>
                   <Pencil
                     size={12}
-                    style={{ color: token.colorTextQuaternary, cursor: 'pointer', flexShrink: 0, marginTop: 2 }}
+                    className="rh-card-icon"
+                    style={{ color: token.colorAccentAmber, cursor: 'pointer', flexShrink: 0, marginTop: 2 }}
                     onClick={startRenaming}
                   />
                 </Tooltip>
                 <Tooltip title={t('card.removeFromChain')}>
                   <X
                     size={13}
-                    style={{ color: token.colorTextQuaternary, cursor: isControlLocked ? 'default' : 'pointer', flexShrink: 0, marginTop: 2, opacity: isControlLocked ? 0.5 : 1 }}
+                    className="rh-card-icon"
+                    style={{ color: token.colorError, cursor: isControlLocked ? 'default' : 'pointer', flexShrink: 0, marginTop: 2 }}
                     onClick={() => { if (!isControlLocked) void handleRemoveClick(); }}
                   />
                 </Tooltip>
@@ -384,7 +332,7 @@ function PluginCard({
         ) : null}
 
         {/* ── Bottom status + actions ────────────────────────────── */}
-        <div style={{ display: 'flex', gap: 6, width: '100%', alignItems: 'center', marginTop: 'auto' }}>
+        <div className="rh-plugin-foot">
           {isCrashed && canRestart && (
             <Tooltip title={t('card.restartPluginHint')}>
               <Button
@@ -418,57 +366,22 @@ function PluginCard({
 
           {/* Left group: bypass toggle + live status. */}
           {!isCrashed && (
-            <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 3, flexShrink: 0 }}>
-              <Tooltip title={plugin.bypassed ? t('card.enablePlugin') : t('card.bypassPlugin')}>
-                <Button
-                  type="text"
-                  size="small"
-                  icon={<Power size={14} strokeWidth={2.2} />}
-                  onClick={() => { void handleToggleBypassClick(); }}
-                  loading={isBypassBusy}
-                  className="btn-pill"
-                  disabled={isControlLocked}
-                  aria-label={plugin.bypassed ? t('card.enablePlugin') : t('card.bypassPlugin')}
-                  style={{
-                    minWidth: 32,
-                    width: 32,
-                    height: 28,
-                    justifyContent: 'center',
-                    paddingInline: 0,
-                    color: plugin.bypassed ? token.colorTextSecondary : bypassButtonColor,
-                    background: bypassButtonBg,
-                    borderColor: bypassButtonBorder,
-                    boxShadow: isActive ? `0 0 10px ${bypassButtonColor}22` : 'none',
-                  }}
-                />
-              </Tooltip>
-              {/* Status caption — plain text under the toggle, not a badge */}
-              <span
-                style={{
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: 3,
-                  fontSize: 8,
-                  fontWeight: 700,
-                  letterSpacing: '0.03em',
-                  textTransform: 'uppercase',
-                  color: statusDotColor,
-                  whiteSpace: 'nowrap',
-                }}
+            <Tooltip title={plugin.bypassed ? t('card.enablePlugin') : t('card.bypassPlugin')}>
+              {/* One control: the power key also carries the status (no separate caption). */}
+              <Button
+                type="text"
+                size="small"
+                icon={<Power size={13} weight="bold" />}
+                onClick={() => { void handleToggleBypassClick(); }}
+                loading={isBypassBusy}
+                className="rh-plugin-power"
+                disabled={isControlLocked}
+                aria-pressed={!plugin.bypassed}
+                style={{ color: bypassButtonColor, background: bypassButtonBg, borderColor: bypassButtonBorder }}
               >
-                <span
-                  style={{
-                    width: 4,
-                    height: 4,
-                    borderRadius: '50%',
-                    background: statusDotColor,
-                    boxShadow: isActive ? `0 0 4px ${statusDotColor}` : 'none',
-                    flexShrink: 0,
-                  }}
-                />
                 {statusText}
-              </span>
-            </div>
+              </Button>
+            </Tooltip>
           )}
 
           {/* Right group: launch control. */}
@@ -481,12 +394,8 @@ function PluginCard({
                 onClick={launchButtonProps.onClick}
                 loading={isLaunching || isClosingGui}
                 disabled={isControlLocked}
-                className="btn-pill btn-tonal"
+                className="btn-tonal rh-plugin-launch"
                 style={{
-                  width: 28,
-                  minWidth: 28,
-                  height: 28,
-                  paddingInline: 0,
                   color: (plugin.gui_open || showBuiltinGui) ? token.colorSuccess : undefined,
                   borderColor: (plugin.gui_open || showBuiltinGui) ? token.colorSuccessBorder : undefined,
                 }}

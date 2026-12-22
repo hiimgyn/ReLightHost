@@ -1,11 +1,28 @@
 import type { ADDON_STRINGS } from '../../addons/registry';
 
-export type SupportedLocale = 'en' | 'vi';
+/** Every UI language, in menu order, under its own name. To add one: a file like `de.ts`, an entry here, and one in `dictionaries`. */
+export const LOCALES = [
+  { code: 'en', name: 'English' },
+  { code: 'vi', name: 'Tiếng Việt' },
+  { code: 'zh', name: '简体中文' },
+  { code: 'ja', name: '日本語' },
+  { code: 'ko', name: '한국어' },
+  { code: 'es', name: 'Español' },
+  { code: 'fr', name: 'Français' },
+  { code: 'de', name: 'Deutsch' },
+  { code: 'pt', name: 'Português' },
+] as const;
+
+export type SupportedLocale = (typeof LOCALES)[number]['code'];
 
 export interface HostSchema {
   app: {
     installRestart: string;
     sessionRestored: string;
+    restoringSession: string;
+    startingEngine: string;
+    loadingPlugins: string;
+    preparingGraph: string;
     updateAvailable: string;
     updateReady: string;
     updateFailed: string;
@@ -24,6 +41,7 @@ export interface HostSchema {
     confirm: string;
     save: string;
     ok: string;
+    search: string;
     system: string;
     scopeInput: string;
     scopeOutput: string;
@@ -215,6 +233,7 @@ export interface HostSchema {
     copyFailed: string;
     removePath: string;
     noCustomPaths: string;
+    supportedFormats: string;
     clickAddPath: string;
   };
   audioSettings: {
@@ -223,6 +242,9 @@ export interface HostSchema {
     audioApi: string;
     allApis: string;
     fullDuplex: string;
+    defaultTag: string;
+    asioMonitorHint: string;
+    standardOutputHint: string;
     refreshDevices: string;
     apply: string;
     cancel: string;
@@ -276,6 +298,7 @@ export interface HostSchema {
     github: string;
     updates: string;
     upToDate: string;
+    updateChannel: string;
     updateCheckFailed: string;
     versionAvailable: string;
     installRestart: string;

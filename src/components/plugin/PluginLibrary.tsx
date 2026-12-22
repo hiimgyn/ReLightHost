@@ -1,14 +1,14 @@
 import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
-import { Drawer, Input, Button, Tabs, Space, Typography, Tooltip, Empty, Spin, message } from 'antd';
+import { Drawer, Input, Button, Tabs, Space, Typography, Tooltip, Empty, Spin, message } from '../../ui';
 import {
   Search,
   RotateCw,
   FolderCog,
   Boxes,
-} from 'lucide-react';
+} from '../../icons';
 import { usePluginStore } from '../../stores/pluginStore';
 import type { PluginInfo } from '../../lib/types';
-import { theme } from 'antd';
+import { theme } from '../../ui';
 import PluginAuthorGroup from './PluginAuthorGroup';
 import { usePluginLibraryFilters } from './usePluginLibraryFilters';
 import { useTranslation } from '../../i18n';
@@ -109,7 +109,7 @@ export default function PluginLibrary({ isOpen, onClose }: PluginLibraryProps) {
             <Tooltip title={t('library.scanSettingsTooltip')}>
               <Button
                 type="text"
-                icon={<FolderCog size={17} style={{ color: token.colorTextSecondary }} />}
+                icon={<FolderCog size={17} style={{ color: token.colorAccentAmber }} />}
                 onClick={() => setShowSettings(true)}
               />
             </Tooltip>
@@ -167,7 +167,7 @@ export default function PluginLibrary({ isOpen, onClose }: PluginLibraryProps) {
             placeholder={t('library.searchPlaceholder')}
             prefix={<Search size={16} style={{ color: token.colorPrimary, marginRight: 6 }} />}
             value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
+            onChange={(e: React.ChangeEvent<HTMLInputElement>) => setSearchQuery(e.target.value)}
             style={{ marginBottom: 12 }}
             allowClear
           />

@@ -1,6 +1,6 @@
 import React, { useRef, useState } from 'react';
-import { Tooltip } from 'antd';
-import { RotateCcw } from 'lucide-react';
+import { Tooltip } from '../../src/ui';
+import { RotateCcw } from '../../src/icons';
 import { useThemeStore } from './host';
 
 export interface AudioKnobProps {
@@ -34,7 +34,7 @@ export const AudioKnob: React.FC<AudioKnobProps> = ({
   defaultValue,
   format = (v) => v.toFixed(1),
   onChange,
-  color = '#6366f1',
+  color = '#a78bfa',
   size = 'md',
   bipolar = false,
   unit,
@@ -173,7 +173,7 @@ export const AudioKnob: React.FC<AudioKnobProps> = ({
         <span
           style={{
             fontSize: cfg.labelSize,
-            color: isDark ? 'rgba(255, 255, 255, 0.72)' : 'rgba(15, 23, 42, 0.75)',
+            color: isDark ? 'rgba(238, 231, 249, 0.76)' : 'rgba(57, 49, 68, 0.76)',
             letterSpacing: '0.03em',
             textTransform: 'uppercase',
             fontWeight: 600,
@@ -227,7 +227,7 @@ export const AudioKnob: React.FC<AudioKnobProps> = ({
           <path
             d={trackPath}
             fill="none"
-            stroke={isDark ? 'rgba(255, 255, 255, 0.12)' : 'rgba(0, 0, 0, 0.12)'}
+            stroke={isDark ? 'rgba(223, 208, 255, 0.17)' : 'rgba(118, 91, 158, 0.17)'}
             strokeWidth={cfg.stroke}
             strokeLinecap="round"
           />
@@ -254,21 +254,21 @@ export const AudioKnob: React.FC<AudioKnobProps> = ({
             height: cfg.capSize,
             background: isDark
               ? (isDragging
-                  ? 'linear-gradient(145deg, #2b3040, #171a24)'
+                  ? 'linear-gradient(145deg, #463653, #292232)'
                   : isHovered
-                  ? 'linear-gradient(145deg, #262a38, #13151e)'
-                  : 'linear-gradient(145deg, #202431, #101218)')
+                  ? 'linear-gradient(145deg, #3c304a, #26202f)'
+                  : 'linear-gradient(145deg, #362b42, #211b29)')
               : (isDragging
-                  ? 'linear-gradient(145deg, #e2e8f0, #cbd5e1)'
+                  ? 'linear-gradient(145deg, #f4edff, #ded1f0)'
                   : isHovered
-                  ? 'linear-gradient(145deg, #ffffff, #e2e8f0)'
-                  : 'linear-gradient(145deg, #ffffff, #f1f5f9)'),
+                  ? 'linear-gradient(145deg, #fff, #eee6f7)'
+                  : 'linear-gradient(145deg, #fff, #f1eafa)'),
             border: `1px solid ${
               isDragging
                 ? color
                 : isDark
                 ? (isHovered ? 'rgba(255, 255, 255, 0.22)' : 'rgba(255, 255, 255, 0.1)')
-                : (isHovered ? 'rgba(0, 0, 0, 0.22)' : 'rgba(0, 0, 0, 0.12)')
+                : (isHovered ? 'rgba(118, 91, 158, 0.28)' : 'rgba(118, 91, 158, 0.16)')
             }`,
             boxShadow: isDark
               ? (isDragging
@@ -276,7 +276,7 @@ export const AudioKnob: React.FC<AudioKnobProps> = ({
                   : '0 4px 10px rgba(0,0,0,0.5), inset 0 1px 1px rgba(255,255,255,0.12)')
               : (isDragging
                   ? `0 0 10px ${color}44, inset 0 1px 1px rgba(255,255,255,0.8)`
-                  : '0 3px 8px rgba(0,0,0,0.12), inset 0 1px 1px rgba(255,255,255,0.9)'),
+                  : '0 5px 13px rgba(78,59,113,0.13), inset 0 1px 1px rgba(255,255,255,0.95)'),
             transform: `rotate(${currentAngle}deg)`,
           }}
         >
@@ -286,7 +286,7 @@ export const AudioKnob: React.FC<AudioKnobProps> = ({
             style={{
               width: cfg.stroke - 1.5,
               height: cfg.capSize * 0.28,
-              backgroundColor: isDragging ? (isDark ? '#ffffff' : '#0f172a') : color,
+              backgroundColor: isDragging ? (isDark ? '#ffffff' : '#493e58') : color,
               boxShadow: `0 0 4px ${color}`,
             }}
           />
@@ -301,7 +301,7 @@ export const AudioKnob: React.FC<AudioKnobProps> = ({
           fontSize: cfg.valueSize,
           color: isDark
             ? (isDragging ? '#ffffff' : 'rgba(255, 255, 255, 0.9)')
-            : (isDragging ? color : 'rgba(15, 23, 42, 0.9)'),
+            : (isDragging ? color : 'rgba(41, 35, 51, 0.92)'),
           textShadow: isDragging ? `0 0 8px ${color}66` : 'none',
         }}
       >

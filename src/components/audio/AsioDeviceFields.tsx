@@ -1,5 +1,5 @@
-import { Alert, Form, Select } from 'antd';
-import { Zap } from 'lucide-react';
+import { Alert, Form, Select } from '../../ui';
+import { Zap } from '../../icons';
 import type { AudioDeviceInfo } from '../../lib/types';
 import { DeviceOption } from './audioDeviceDisplay';
 import { useTranslation } from '../../i18n';
@@ -10,21 +10,8 @@ interface AsioDeviceFieldsProps {
 }
 
 /** "Ch 1-2", "Ch 3-4", ... one option per stereo pair the device exposes. */
-function ChannelPairOptions({ channelCount }: { channelCount: number }) {
-  const pairs = Math.max(1, Math.floor(channelCount / 2));
-  return (
-    <>
-      {Array.from({ length: pairs }, (_, i) => {
-        const offset = i * 2;
-        return (
-          <Select.Option key={offset} value={offset}>
-            {`Ch ${offset + 1}-${offset + 2}`}
-          </Select.Option>
-        );
-      })}
-    </>
-  );
-}
+const channelPairOptions = (channelCount: number) =>
+  Array.from({ length: Math.max(1, Math.floor(channelCount / 2)) }, (_, i) => ({ value: i * 2, label: `Ch ${i * 2 + 1}-${i * 2 + 2}` }));
 
 /** ASIO mode: a single full-duplex device handles both input and output. */
 export default function AsioDeviceFields({ asioDevices, monitorOutputDevices }: AsioDeviceFieldsProps) {
@@ -71,16 +58,12 @@ export default function AsioDeviceFields({ asioDevices, monitorOutputDevices }: 
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: 16 }}>
           {showInputChannelPicker && (
             <Form.Item label={t('audioSettings.inputChannelLabel')} name="inputChannelOffset">
-              <Select size="large">
-                <ChannelPairOptions channelCount={selectedDevice?.input_channels ?? 2} />
-              </Select>
+              <Select size="large" options={channelPairOptions(selectedDevice?.input_channels ?? 2)} />
             </Form.Item>
           )}
           {showOutputChannelPicker && (
             <Form.Item label={t('audioSettings.outputChannelLabel')} name="outputChannelOffset">
-              <Select size="large">
-                <ChannelPairOptions channelCount={selectedDevice?.output_channels ?? 2} />
-              </Select>
+              <Select size="large" options={channelPairOptions(selectedDevice?.output_channels ?? 2)} />
             </Form.Item>
           )}
         </div>
@@ -89,7 +72,7 @@ export default function AsioDeviceFields({ asioDevices, monitorOutputDevices }: 
       <Form.Item
         label={t('audioSettings.asioMonitorLabel')}
         name="virtualOutputDevice"
-        extra="WASAPI monitor output used with the Monitor Output toggle to check audio."
+        extra={t('audioSettings.asioMonitorHint')}
       >
         <Select size="large" placeholder={t('audioSettings.noneDisabled')} allowClear optionLabelProp="label">
           <Select.Option value="" label={t('audioSettings.noneDisabled')}>

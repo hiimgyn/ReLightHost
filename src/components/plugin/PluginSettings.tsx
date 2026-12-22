@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react';
-import { Modal, Button, Space, Typography, Tag, message, theme, Tooltip } from 'antd';
+import { Modal, Button, Space, Typography, Tag, message, theme, Tooltip } from '../../ui';
 import {
   FolderOpen,
   Trash2,
@@ -8,7 +8,7 @@ import {
   RefreshCw,
   Copy,
   Info,
-} from 'lucide-react';
+} from '../../icons';
 import { open } from '@tauri-apps/plugin-dialog';
 import { invoke } from '@tauri-apps/api/core';
 import { usePluginStore } from '../../stores/pluginStore';
@@ -110,7 +110,7 @@ export default function PluginSettings({ isOpen, onClose }: PluginSettingsProps)
               border: `1px solid ${token.colorPrimary}38`,
             }}
           >
-            <FolderCog size={18} style={{ color: token.colorPrimary }} />
+            <FolderCog size={18} style={{ color: token.colorAccentAmber }} />
           </div>
           <div>
             <Text strong style={{ fontSize: 16, display: 'block', lineHeight: 1.2 }}>
@@ -166,7 +166,7 @@ export default function PluginSettings({ isOpen, onClose }: PluginSettingsProps)
           marginBottom: 18,
         }}
       >
-        <Info size={15} style={{ color: token.colorPrimary, marginTop: 2, flexShrink: 0 }} />
+        <Info size={15} style={{ color: token.colorAccentSky, marginTop: 2, flexShrink: 0 }} />
         <Text style={{ fontSize: 12, lineHeight: 1.5, color: token.colorTextSecondary }}>
           {t('scanSettings.infoBanner')}
         </Text>
@@ -202,7 +202,7 @@ export default function PluginSettings({ isOpen, onClose }: PluginSettingsProps)
                 color: token.colorText,
               }}
             >
-              <FolderOpen size={13} style={{ color: token.colorPrimary, flexShrink: 0 }} />
+              <FolderOpen size={13} style={{ color: token.colorAccentAmber, flexShrink: 0 }} />
               <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                 {p}
               </span>
@@ -245,7 +245,7 @@ export default function PluginSettings({ isOpen, onClose }: PluginSettingsProps)
                 transition: 'all 160ms ease',
               }}
             >
-              <FolderOpen size={14} style={{ color: token.colorPrimary, flexShrink: 0 }} />
+              <FolderOpen size={14} style={{ color: token.colorAccentAmber, flexShrink: 0 }} />
               <Tooltip title={path}>
                 <Text
                   style={{
@@ -320,7 +320,7 @@ export default function PluginSettings({ isOpen, onClose }: PluginSettingsProps)
           gap: 8,
         }}
       >
-        <Text type="secondary" style={{ fontSize: 11 }}>Supported formats:</Text>
+        <Text type="secondary" style={{ fontSize: 11 }}>{t('scanSettings.supportedFormats')}</Text>
         <Space size={6}>
           <Tag color="purple">VST3</Tag>
           <Tag color="blue">VST2 (.dll)</Tag>

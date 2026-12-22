@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
-import { App, Button, Empty, Input, Modal, Space, Tooltip } from 'antd';
-import { Check, FileUp, Pencil, Save, Trash2, X } from 'lucide-react';
+import { App, Button, Empty, Input, Modal, Space, Tooltip } from '../../ui';
+import { Check, FileUp, Pencil, Save, Trash2, X } from '../../icons';
 import { open as openFileDialog } from '@tauri-apps/plugin-dialog';
 import type { PluginInstanceInfo } from '../../lib/types';
 import * as tauri from '../../lib/tauri';
@@ -89,7 +89,7 @@ export default function PluginPresetsModal({ plugin, open, onClose }: PluginPres
           value={name}
           maxLength={64}
           status={nameInvalid ? 'error' : undefined}
-          onChange={(e) => setName(e.target.value)}
+          onChange={(e: React.ChangeEvent<HTMLInputElement>) => setName(e.target.value)}
           onPressEnter={save}
         />
         <Button type="primary" icon={<Save size={14} />} disabled={!isValidName(name)} loading={busy} onClick={save}>
@@ -111,9 +111,9 @@ export default function PluginPresetsModal({ plugin, open, onClose }: PluginPres
                 value={renaming.to}
                 maxLength={64}
                 status={isValidName(renaming.to) ? undefined : 'error'}
-                onChange={(e) => setRenaming({ from: preset, to: e.target.value })}
+                onChange={(e: React.ChangeEvent<HTMLInputElement>) => setRenaming({ from: preset, to: e.target.value })}
                 onPressEnter={confirmRename}
-                onKeyDown={(e) => e.key === 'Escape' && setRenaming(null)}
+                onKeyDown={(e: React.KeyboardEvent<HTMLInputElement>) => { if (e.key === 'Escape') { e.preventDefault(); setRenaming(null); } }}
                 suffix={
                   <Space size={4}>
                     <Check size={14} style={{ cursor: 'pointer' }} onClick={confirmRename} />

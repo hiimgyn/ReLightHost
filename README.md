@@ -32,7 +32,7 @@ VST3, VST2, and CLAP hosting are all implemented as raw FFI against each format'
 
 | Feature | Description |
 |---|---|
-| Plugin chain | Add, remove, reorder, swap, bypass, and rename plugins in a linear processing chain |
+| Plugin chain | Add, remove, reorder, swap, bypass, and rename plugins in a linear processing chain — drag a card anywhere to move it, or use the arrow keys |
 | Plugin library | Search, filter, and group plugins by manufacturer before adding them to the chain |
 | Multi-format support | VST3, VST2 (.dll), CLAP, and add-ons — all hosted via raw FFI, no per-format SDK dependency |
 | Native GUI support | Open plugin editors in native windows when the plugin exposes one |
@@ -46,15 +46,22 @@ VST3, VST2, and CLAP hosting are all implemented as raw FFI against each format'
 | Auto-save | Structural chain changes are persisted automatically |
 | System tray | Minimize to tray, restore from the tray, and a full iconized tray menu (mute/monitor-output toggles reflect live state, one-click Reload Audio) |
 | Startup options | Windows startup registration and show-hidden behavior on launch |
-| Theme support | Persistent dark and light theme toggle |
+| Theme support | Persistent dark and light themes, each with its own animated loading screen (moonlit night / sunny sky) |
+| 9 languages | English, Tiếng Việt, 简体中文, 日本語, 한국어, Español, Français, Deutsch, Português — follows the system language on first run, switchable from the header |
 | AI & DSP add-ons | DeepFilterNet 3 (AI SOTA speech denoiser), Compressor, RNNoise, and Voice Designer |
 | Pro-Audio Modern GUI | Metal rotary dials (`AudioKnob` with 5x fine-tuning), interactive dynamic transfer curves, 3-band Bode plots, dual oscilloscopes, and neural VAD orbs |
 
 ---
 
-## Screenshot
+## Screenshots
 
-![Main window](Screenshot.webp)
+![Main window, dark theme](Screenshot.webp)
+
+![Main window, light theme](Screenshot-light.webp)
+
+| Loading, dark theme | Loading, light theme |
+|---|---|
+| ![Loading screen, dark theme](Screenshot-loading.webp) | ![Loading screen, light theme](Screenshot-loading-light.webp) |
 
 ---
 
@@ -69,7 +76,8 @@ VST3, VST2, and CLAP hosting are all implemented as raw FFI against each format'
 | React 19 | UI framework |
 | TypeScript | Type safety |
 | Vite 8 | Build tool and dev server |
-| Ant Design 6 | Component library |
+| In-house UI kit (`src/ui`) | Components: dialogs, menus, forms, notifications |
+| Phosphor Icons | Icon set |
 | Zustand | State management |
 | Tailwind CSS 4 | Utility styling |
 

@@ -1,4 +1,4 @@
-import { Checkbox, Form, Select } from 'antd';
+import { Checkbox, Form, Select } from '../../ui';
 import type { AudioDeviceInfo } from '../../lib/types';
 import { DeviceOption } from './audioDeviceDisplay';
 import { useTranslation } from '../../i18n';
@@ -26,7 +26,7 @@ export default function StandardDeviceFields({ inputDevices, outputDevices }: St
           ))}
         </Select>
       </Form.Item>
-      <Form.Item name="followDefaultInput" valuePropName="checked" style={{ marginTop: -16 }}>
+      <Form.Item name="followDefaultInput" valuePropName="checked" style={{ marginTop: -6 }}>
         <Checkbox>{t('audioSettings.followDefaultInput')}</Checkbox>
       </Form.Item>
 
@@ -46,7 +46,7 @@ export default function StandardDeviceFields({ inputDevices, outputDevices }: St
       <Form.Item
         label={t('audioSettings.standardOutputLabel')}
         name="outputDevice"
-        extra="Hardware monitoring device (speakers/headphones). Enabled when Monitor Output is ON."
+        extra={t('audioSettings.standardOutputHint')}
       >
         <Select size="large" placeholder={t('audioSettings.noneDisabled')} allowClear optionLabelProp="label">
           <Select.Option value="" label={t('audioSettings.noneDisabled')}>
@@ -59,7 +59,7 @@ export default function StandardDeviceFields({ inputDevices, outputDevices }: St
           ))}
         </Select>
       </Form.Item>
-      <Form.Item name="followDefaultOutput" valuePropName="checked" style={{ marginTop: -8 }}>
+      <Form.Item name="followDefaultOutput" valuePropName="checked" style={{ marginTop: -6 }}>
         <Checkbox>{t('audioSettings.followDefaultOutput')}</Checkbox>
       </Form.Item>
     </>

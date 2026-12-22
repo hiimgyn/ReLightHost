@@ -1,5 +1,5 @@
-import { Modal } from 'antd';
-import { Mic, Flame } from 'lucide-react';
+import { Modal } from '../../../src/ui';
+import { Mic, Flame } from '../../../src/icons';
 import type { PluginInstanceInfo } from '../../ui-common/host';
 import { useTranslation } from '../../ui-common/host';
 import { useThemeStore } from '../../ui-common/host';
@@ -139,7 +139,7 @@ export default function VoiceGui({ plugin, isOpen, onClose }: Props) {
                 isDark ? 'text-indigo-400' : 'text-indigo-600'
               }`}
             >
-              Tonal Balance (Interactive EQ)
+              {t('voice.tonalHeader')}
             </span>
           </div>
           <div className="flex items-center justify-around">

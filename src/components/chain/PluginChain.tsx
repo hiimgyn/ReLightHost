@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { lazy, Suspense } from 'react';
-import { Button, Space, Tag, Tooltip, message, theme, Typography } from 'antd';
+import { Button, Space, Tag, Tooltip, message, theme, Typography } from '../../ui';
 import { listen } from '@tauri-apps/api/event';
-import { AudioWaveform, GripVertical, Mic, Plus, Volume2 } from 'lucide-react';
+import { AudioWaveform, GripVertical, Mic, Plus, Volume2 } from '../../icons';
 import { useShallow } from 'zustand/react/shallow';
 import { usePluginStore } from '../../stores/pluginStore';
 import { useAudioStore } from '../../stores/audioStore';
@@ -182,19 +182,7 @@ export default function PluginChain() {
   // Insertion indicator, absolutely positioned so it never shifts the layout —
   // the end slots have no arrow to recolor, so this is what makes them visible.
   const insertBar = (pos: number) => showInsertAt(pos) && (
-    <span
-      style={{
-        position: 'absolute',
-        left: '50%',
-        top: '50%',
-        width: 3,
-        height: 120,
-        transform: 'translate(-50%, -50%)',
-        borderRadius: 2,
-        background: token.colorPrimary,
-        pointerEvents: 'none',
-      }}
-    />
+    <span className="rh-insert-bar" />
   );
 
   const getDeviceName = (deviceId: string | null) => {
@@ -281,7 +269,8 @@ export default function PluginChain() {
 
   const handleContextMenu = (e: ReactMouseEvent) => {
     e.preventDefault();
-    if (addLocked) return;
+    // Dialogs and menus opened from a card are portals: their events still bubble here through React.
+    if (addLocked || !e.currentTarget.contains(e.target as Node)) return;
     setShowPluginLibrary(true);
   };
 
@@ -368,7 +357,7 @@ export default function PluginChain() {
                 alignContent: 'flex-start',
                 columnGap: 0,
                 rowGap: 20,
-                minHeight: 158,
+                minHeight: 148,
               }}
             >
               {/* Plugin cards with drop zones between them — no leading IN
@@ -400,15 +389,16 @@ export default function PluginChain() {
                         flexShrink: 0,
                         padding: '4px 6px',
                         borderRadius: 999,
-                        minWidth: index === 0 ? 20 : undefined,
-                        transform: showInsertAt(index) ? 'translateY(-2px) scale(1.12)' : 'none',
-                        background: showInsertAt(index) ? 'var(--rh-chain-insert-bg)' : 'transparent',
+                        // Same width as a slot holding an arrow, so the first
+                        // card of every wrapped row lines up with this one.
+                        minWidth: index === 0 ? 40 : undefined,
+                        
                         boxShadow: 'none',
                         transition: 'transform 140ms cubic-bezier(0.4, 0, 0.2, 1), background 140ms ease',
                       }}
                     >
                       {index > 0 && (
-                        <span style={{ display: 'block', transform: isWrapBreak ? 'rotate(90deg)' : 'none' }}>
+                        <span style={{ display: 'block', transform: isWrapBreak ? 'rotate(90deg)' : 'none', opacity: showInsertAt(index) ? 0 : 1, transition: 'opacity 120ms ease' }}>
                           <CurvedArrow
                             color={showInsertAt(index) ? token.colorPrimary : undefined}
                             active={isMonitoring && !plugin.bypassed}
@@ -421,10 +411,15 @@ export default function PluginChain() {
                     {/* Card wrapper — drop target */}
                     <div
                       data-plugin-card-index={index}
+                      className="rh-card-slot"
+                      tabIndex={0}
+                      aria-label={`${plugin.name} · ${t('card.dragToReorder')}`}
+                      onPointerDown={(e) => startPointerDrag(e, index)}
+                      onKeyDown={(e) => { if (e.target === e.currentTarget) moveByKey(e, index); }}
                       style={{
                         position: 'relative',
                         width: 216,
-                        height: 158,
+                        height: 148,
                         display: 'flex',
                         flexDirection: 'column',
                         flexShrink: 0,
@@ -435,7 +430,7 @@ export default function PluginChain() {
                           ? 'translateY(-8px) scale(1.02)'
                           : 'none',
                         transition: 'opacity 0.15s ease, transform 0.16s cubic-bezier(0.4, 0, 0.2, 1)',
-                        borderRadius: 12,
+                        borderRadius: 16,
                         zIndex: isSwapTarget ? 2 : 1,
                       }}
                     >
@@ -446,9 +441,6 @@ export default function PluginChain() {
                         onRemove={handleRemovePlugin}
                         onToggleBypass={handleToggleBypassPlugin}
                         onCrashStatusChanged={fetchCrashStatuses}
-                        onDragHandlePointerDown={(e) => startPointerDrag(e, index)}
-                        onDragHandleKeyDown={(e) => moveByKey(e, index)}
-                        isDragging={draggedIndex === index}
                         onLaunch={handleLaunchPlugin}
                       />
                     </div>
@@ -471,8 +463,6 @@ export default function PluginChain() {
                   padding: '4px 6px',
                   minWidth: 20,
                   borderRadius: 999,
-                  transform: showInsertAt(pluginChain.length) ? 'translateY(-2px) scale(1.12)' : 'none',
-                  background: showInsertAt(pluginChain.length) ? 'var(--rh-chain-insert-bg)' : 'transparent',
                   boxShadow: 'none',
                   transition: 'transform 140ms cubic-bezier(0.4, 0, 0.2, 1), background 140ms ease',
                 }}
@@ -490,7 +480,7 @@ export default function PluginChain() {
                 }}
               >
                 <Space size={6}>
-                  <GripVertical size={14} />
+                  <GripVertical size={14} weight="bold" />
                   <span>{dragLabel}</span>
                 </Space>
               </div>

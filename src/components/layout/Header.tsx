@@ -1,10 +1,10 @@
 import { useState, useEffect, useId } from "react";
-import { Button, Space, Tooltip, Typography, theme, Badge, message } from "antd";
+import { Button, Dropdown, Space, Tooltip, Typography, theme, message } from "../../ui";
 import { listen } from "@tauri-apps/api/event";
 import { getVersion } from "@tauri-apps/api/app";
 
 const { Text, Title } = Typography;
-import {
+import { Check, Power,
   Sliders,
   Settings2,
   Sun,
@@ -15,12 +15,12 @@ import {
   VolumeX,
   Headphones,
   Languages,
-} from "lucide-react";
+} from "../../icons";
 import { useShallow } from "zustand/react/shallow";
 import { useThemeStore } from "../../stores/themeStore";
 import { useAudioStore } from "../../stores/audioStore";
 import { usePluginStore } from "../../stores/pluginStore";
-import { useTranslation, getTranslation } from "../../i18n";
+import { useTranslation, getTranslation, LOCALES } from "../../i18n";
 import { useLocaleStore } from "../../stores/localeStore";
 import AudioSettings from "../audio/AudioSettings";
 import AppSettings from "../settings/AppSettings";
@@ -82,7 +82,7 @@ const Logo = ({ src, size = 52 }: { src: string; size?: number }) => {
 
 export default function Header() {
   const { theme: appTheme, toggleTheme } = useThemeStore();
-  const { t, locale, toggleLocale } = useTranslation();
+  const { t, locale, setLocale } = useTranslation();
   const { token } = theme.useToken();
   const {
     status,
@@ -266,50 +266,22 @@ export default function Header() {
         {/* Controls */}
         <Space size={10} wrap style={{ justifyContent: "flex-end" }}>
           <Tooltip title={status.is_monitoring ? t('header.clickToStopEngine') : t('header.clickToStartEngine')}>
-            <div
-              role="button"
-              tabIndex={0}
+            <button
+              type="button"
+              className="rh-engine"
+              data-state={isEngineReady ? 'on' : status.is_monitoring ? 'starting' : 'off'}
+              aria-pressed={status.is_monitoring}
+              disabled={isChainInitializing || isTogglingEngine}
               onClick={handleToggleEngine}
-              onKeyDown={(e) => (e.key === "Enter" || e.key === " ") && handleToggleEngine()}
-              style={{
-                display: "inline-flex",
-                alignItems: "center",
-                gap: 8,
-                padding: "6px 12px",
-                borderRadius: 999,
-                background: token.colorBgContainer,
-                border: `1px solid ${status.is_monitoring ? token.colorPrimaryBorder : token.colorBorderSecondary}`,
-                cursor: isChainInitializing || isTogglingEngine ? "not-allowed" : "pointer",
-                transition: "all 0.2s cubic-bezier(0.4, 0, 0.2, 1)",
-                userSelect: "none",
-                boxShadow: status.is_monitoring ? `0 0 10px ${token.colorPrimary}22` : "none",
-              }}
-              className="rh-engine-badge"
             >
-              {isTogglingEngine ? (
-                <Loader2 className="animate-spin" size={13} style={{ color: token.colorPrimary }} />
-              ) : isEngineReady ? (
-                <Badge status="processing" color={token.colorSuccess} />
-              ) : status.is_monitoring ? (
-                <Loader2 className="animate-spin" size={13} style={{ color: token.colorWarning }} />
-              ) : (
-                <Badge status="default" color={token.colorTextQuaternary} />
-              )}
-              <Text
-                style={{
-                  fontSize: 12,
-                  fontWeight: 600,
-                  cursor: "inherit",
-                  color: isEngineReady
-                    ? token.colorSuccess
-                    : status.is_monitoring
-                    ? token.colorWarning
-                    : token.colorTextSecondary,
-                }}
-              >
-                {engineLabel}
-              </Text>
-            </div>
+              <span className="rh-engine-key">
+                {isTogglingEngine || (status.is_monitoring && !isEngineReady)
+                  ? <Loader2 className="animate-spin" size={14} />
+                  : <Power size={14} weight="bold" />}
+              </span>
+              <span className="rh-engine-label">{engineLabel}</span>
+              <span className="rh-engine-bars" aria-hidden="true"><i /><i /><i /><i /><i /></span>
+            </button>
           </Tooltip>
 
           <div style={{ display: 'inline-flex', alignItems: 'center', gap: 2, padding: 4, borderRadius: 12, background: token.colorBgContainer, border: `1px solid ${token.colorBorderSecondary}` }}>
@@ -337,16 +309,9 @@ export default function Header() {
               <Button
                 type="text"
                 size="small"
-                icon={
-                  <Headphones
-                    size={15}
-                    style={{
-                      color: isLoopbackEnabled
-                        ? token.colorPrimary
-                        : token.colorTextSecondary,
-                    }}
-                  />
-                }
+                className="rh-toggle"
+                aria-pressed={isLoopbackEnabled}
+                icon={<Headphones size={15} weight={isLoopbackEnabled ? 'fill' : 'regular'} />}
                 onClick={() => setLoopback(!isLoopbackEnabled)}
               />
             </Tooltip>
@@ -354,7 +319,7 @@ export default function Header() {
               <Button
                 type="text"
                 size="small"
-                icon={<RotateCw size={14} className={isReloadingDevice ? "animate-spin" : ""} style={{ color: token.colorInfo }} />}
+                icon={<RotateCw size={14} className={isReloadingDevice ? "animate-spin" : ""} style={{ color: token.colorAccentSky }} />}
                 loading={isReloadingDevice}
                 onClick={handleReloadDevice}
               />
@@ -366,7 +331,7 @@ export default function Header() {
               <Button
                 type="text"
                 size="small"
-                icon={<Sliders size={15} style={{ color: token.colorInfo }} />}
+                icon={<Sliders size={15} style={{ color: token.colorAccentTeal }} />}
                 onClick={() => setShowAudioSettings(true)}
               />
             </Tooltip>
@@ -374,39 +339,48 @@ export default function Header() {
               <Button
                 type="text"
                 size="small"
-                icon={<Settings2 size={15} style={{ color: token.colorPrimary }} />}
+                icon={<Settings2 size={15} style={{ color: token.colorAccentPink }} />}
                 onClick={() => setShowAppSettings(true)}
               />
             </Tooltip>
           </div>
 
           <div style={{ display: 'inline-flex', alignItems: 'center', gap: 2, padding: 4, borderRadius: 12, background: token.colorBgContainer, border: `1px solid ${token.colorBorderSecondary}` }}>
-            <Tooltip title={t('header.languageTooltip')}>
+            <Dropdown
+              menu={{
+                items: LOCALES.map((l) => ({
+                  key: l.code,
+                  label: l.name,
+                  icon: <Check size={13} weight="bold" style={{ color: token.colorPrimary, visibility: l.code === locale ? 'visible' : 'hidden' }} />,
+                  onClick: () => setLocale(l.code),
+                })),
+              }}
+            >
               <Button
                 type="text"
                 size="small"
-                onClick={toggleLocale}
+                title={t('header.languageTooltip')}
                 style={{
                   display: 'inline-flex',
                   alignItems: 'center',
                   gap: 4,
                   fontSize: 11,
                   fontWeight: 700,
-                  color: token.colorPrimary,
+                  color: token.colorAccentSky,
                   padding: '0 6px',
                 }}
               >
                 <Languages size={14} />
                 <span>{locale.toUpperCase()}</span>
               </Button>
-            </Tooltip>
+            </Dropdown>
             <Tooltip title={appTheme === "dark" ? t('header.lightThemeTooltip') : t('header.darkThemeTooltip')}>
               <Button
                 type="text"
                 size="small"
                 icon={
                   appTheme === "dark" ? (
-                    <Moon size={15} style={{ color: token.colorWarning }} />
+                    <Moon size={15} style={{ color: token.colorAccentSky }} />
                   ) : (
                     <Sun size={15} style={{ color: token.colorWarning }} />
                   )

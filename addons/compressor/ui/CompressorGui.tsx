@@ -1,5 +1,5 @@
-import { Modal, Switch } from 'antd';
-import { Activity } from 'lucide-react';
+import { Modal, Switch } from '../../../src/ui';
+import { Activity } from '../../../src/icons';
 import type { PluginInstanceInfo } from '../../ui-common/host';
 import { useTranslation } from '../../ui-common/host';
 import { useThemeStore } from '../../ui-common/host';

@@ -1,10 +1,10 @@
-import { Tag, Tooltip, theme } from 'antd';
+import { Tag, Tooltip, theme } from '../../ui';
 import {
   Boxes,
   Building2,
   Hash,
   Tag as TagIcon,
-} from 'lucide-react';
+} from '../../icons';
 import type { CSSProperties, ReactNode } from 'react';
 import type { PluginInstanceInfo } from '../../lib/types';
 import { useTranslation } from '../../i18n';
@@ -78,7 +78,7 @@ export default function PluginMetaChips({ plugin }: PluginMetaChipsProps) {
       alignItems: 'center',
       gap: 3,
       minWidth: 0,
-      maxWidth: isPrimary ? 72 : isVersion ? 56 : 50,
+      maxWidth: isPrimary ? 76 : isVersion ? 50 : 58,
       padding: isPrimary ? '2px 6px' : '1px 6px',
       margin: 0,
       borderRadius: 6,
@@ -89,7 +89,7 @@ export default function PluginMetaChips({ plugin }: PluginMetaChipsProps) {
         ? token.colorBgContainer
         : token.colorFillQuaternary,
       color: isPrimary ? formatPalette.color : token.colorTextSecondary,
-      fontSize: isPrimary ? 9.5 : 9,
+      fontSize: 10,
       fontWeight: isPrimary ? 700 : 500,
       letterSpacing: isPrimary ? 0.4 : 0.1,
       textTransform: isPrimary ? 'uppercase' : 'none',

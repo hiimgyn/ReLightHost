@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react';
-import type { MessageInstance } from 'antd/es/message/interface';
+import type { MessageInstance } from '../../ui';
 import type { KeyboardEvent as ReactKeyboardEvent, PointerEvent as ReactPointerEvent, RefObject } from 'react';
 import type { PluginInstanceInfo } from '../../lib/types';
 import { useTranslation } from '../../i18n';
@@ -23,6 +23,9 @@ const OUTSIDE_MARGIN = 24;
  * Pointer-based drag session for reordering/swapping plugin cards
  * (more reliable than HTML5 DnD inside the Tauri WebView).
  */
+const DRAG_THRESHOLD = 5;
+const INTERACTIVE = 'button, input, textarea, select, a, [role="button"], .rh-card-icon';
+
 export function usePluginDragDrop({
   pluginChain,
   rowRef,
@@ -65,17 +68,42 @@ export function usePluginDragDrop({
     }
   };
 
+  /**
+   * Pointer down anywhere on a card arms a drag; it only starts once the pointer has moved
+   * DRAG_THRESHOLD px, so plain clicks on the card and its controls keep working.
+   */
   const startPointerDrag = (e: ReactPointerEvent, index: number) => {
     if (isChainInitializing || isDeleteAllBusy || draggingRef.current) return;
     if (e.button !== 0) return;
-    e.preventDefault();
+    const card = e.currentTarget as Element;
+    const target = e.target as Element;
+    // Not from the card's dialogs (portals bubble here through React), nor from its controls.
+    if (!card.contains(target) || target.closest(INTERACTIVE)) return;
+    const { clientX: x0, clientY: y0, pointerId } = e;
+    const disarm = () => {
+      window.removeEventListener('pointermove', onArmedMove);
+      window.removeEventListener('pointerup', disarm);
+      window.removeEventListener('pointercancel', disarm);
+    };
+    const onArmedMove = (ev: globalThis.PointerEvent) => {
+      if (Math.hypot(ev.clientX - x0, ev.clientY - y0) < DRAG_THRESHOLD) return;
+      disarm();
+      beginDrag(card, pointerId, ev.clientX, ev.clientY, index);
+    };
+    window.addEventListener('pointermove', onArmedMove);
+    window.addEventListener('pointerup', disarm);
+    window.addEventListener('pointercancel', disarm);
+  };
+
+  const beginDrag = (card: Element, pointerId: number, x: number, y: number, index: number) => {
+    if (draggingRef.current) return;
     // Keep receiving move/up even if the pointer leaves the WebView.
-    try { (e.currentTarget as Element).setPointerCapture(e.pointerId); } catch { /* not capturable */ }
+    try { card.setPointerCapture(pointerId); } catch { /* not capturable */ }
 
     const from = index;
     draggingRef.current = true;
     setDragLabel(pluginChain[index]?.name ?? 'Plugin');
-    setDragPointer({ x: e.clientX, y: e.clientY });
+    setDragPointer({ x, y });
     setDraggedIndex(index);
     setTarget(null, null);
 

@@ -9,13 +9,13 @@ import {
   message,
   Typography,
   theme,
-} from "antd";
+} from "../../ui";
 import {
   Check,
   Sliders,
   Zap,
   RefreshCw,
-} from 'lucide-react';
+} from '../../icons';
 import { useAudioStore } from "../../stores/audioStore";
 import { getFollowDefaultDevice, setFollowDefaultDevice } from "../../lib/tauri";
 import { getHostTypeColor, isAsioHost, isAsioId } from "./audioDeviceDisplay";
@@ -217,7 +217,7 @@ export default function AudioSettings({ isOpen, onClose }: AudioSettingsProps) {
               border: `1px solid ${token.colorPrimary}38`,
             }}
           >
-            <Sliders size={18} style={{ color: token.colorPrimary }} />
+            <Sliders size={18} style={{ color: token.colorAccentTeal }} />
           </div>
           <div>
             <Text strong style={{ fontSize: 16, display: 'block', lineHeight: 1.2 }}>
@@ -245,7 +245,7 @@ export default function AudioSettings({ isOpen, onClose }: AudioSettingsProps) {
         <Button key="cancel" onClick={handleClose} style={{ minWidth: 70, borderRadius: 8 }}>
           {t('audioSettings.cancel')}
         </Button>,
-        <Button key="refresh" icon={<RefreshCw size={14} />} onClick={fetchDevices} style={{ borderRadius: 8 }}>
+        <Button key="refresh" icon={<RefreshCw size={14} style={{ color: token.colorAccentSky }} />} onClick={fetchDevices} style={{ borderRadius: 8 }}>
           {t('audioSettings.refreshDevices')}
         </Button>,
         <Button
@@ -271,7 +271,7 @@ export default function AudioSettings({ isOpen, onClose }: AudioSettingsProps) {
             placeholder={t('audioSettings.allApis')}
             allowClear
             value={selectedHostType || undefined}
-            onChange={(v) => handleHostTypeChange(v ?? "")}
+            onChange={(v: string | undefined) => handleHostTypeChange(v ?? "")}
           >
             {hostTypes.map((ht) => (
               <Select.Option key={ht} value={ht}>

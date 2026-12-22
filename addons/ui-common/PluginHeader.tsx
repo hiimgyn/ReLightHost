@@ -1,6 +1,6 @@
 import React from 'react';
-import { Badge, Tooltip } from 'antd';
-import { Power, RotateCcw } from 'lucide-react';
+import { Badge, Tooltip } from '../../src/ui';
+import { Power, RotateCcw } from '../../src/icons';
 import { useThemeStore } from './host';
 import { useTranslation } from './host';
 
@@ -19,7 +19,7 @@ export const PluginHeader: React.FC<PluginHeaderProps> = ({
   title,
   subtitle,
   badgeText = 'SYSTEM DSP',
-  badgeColor = '#6366f1',
+  badgeColor = '#a78bfa',
   enabled = true,
   onToggleEnabled,
   onResetAll,
@@ -61,7 +61,7 @@ export const PluginHeader: React.FC<PluginHeaderProps> = ({
         <div>
           <div className="flex items-center gap-2">
             <h2
-              className={`text-sm font-bold tracking-wide uppercase m-0 leading-none ${
+              className={`text-sm font-semibold tracking-tight m-0 leading-none ${
                 isDark ? 'text-white' : 'text-slate-900'
               }`}
             >

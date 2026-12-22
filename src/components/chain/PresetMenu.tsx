@@ -1,7 +1,7 @@
 import { useState } from 'react';
-import { App, Button, Dropdown, Input, Modal, Tooltip } from 'antd';
-import type { MenuProps } from 'antd';
-import { Bookmark, Save, Trash2 } from 'lucide-react';
+import { App, Button, Dropdown, Input, Modal, Tooltip, theme } from '../../ui';
+import type { MenuProps } from '../../ui';
+import { Bookmark, Save, Trash2 } from '../../icons';
 import * as tauri from '../../lib/tauri';
 import { usePluginStore } from '../../stores/pluginStore';
 import { useTranslation } from '../../i18n';
@@ -13,6 +13,7 @@ export const isValidName = (name: string) =>
 
 export default function PresetMenu({ disabled }: { disabled: boolean }) {
   const { t } = useTranslation();
+  const { token } = theme.useToken();
   const { message, modal } = App.useApp();
   const fetchChain = usePluginStore((s) => s.fetchChain);
   const [presets, setPresets] = useState<string[]>([]);
@@ -91,7 +92,7 @@ export default function PresetMenu({ disabled }: { disabled: boolean }) {
   };
 
   const items: MenuProps['items'] = [
-    { key: '__save', icon: <Save size={14} />, label: t('chain.savePreset'), onClick: () => setSaveOpen(true) },
+    { key: '__save', icon: <Save size={14} style={{ color: token.colorSuccess }} />, label: t('chain.savePreset'), onClick: () => setSaveOpen(true) },
     { type: 'divider' },
     ...(presets.length === 0
       ? [{ key: '__empty', disabled: true, label: t('chain.noPresets') }]
@@ -121,9 +122,9 @@ export default function PresetMenu({ disabled }: { disabled: boolean }) {
 
   return (
     <>
-      <Dropdown menu={{ items }} trigger={['click']} disabled={disabled} onOpenChange={(open) => open && refresh()}>
+      <Dropdown menu={{ items }} trigger={['click']} disabled={disabled} onOpenChange={(open: boolean) => open && refresh()}>
         <Tooltip title={t('chain.presets')}>
-          <Button size="middle" icon={<Bookmark size={15} />} className="btn-pill">
+          <Button size="middle" icon={<Bookmark size={15} style={{ color: token.colorAccentAmber }} />} className="btn-pill">
             {t('chain.presets')}
           </Button>
         </Tooltip>
@@ -132,6 +133,8 @@ export default function PresetMenu({ disabled }: { disabled: boolean }) {
         open={saveOpen}
         title={t('chain.savePreset')}
         onOk={save}
+        okText={t('common.save')}
+        cancelText={t('common.cancel')}
         okButtonProps={{ disabled: !isValidName(name), loading: busy }}
         onCancel={() => setSaveOpen(false)}
         destroyOnHidden
@@ -142,7 +145,7 @@ export default function PresetMenu({ disabled }: { disabled: boolean }) {
           value={name}
           maxLength={64}
           status={nameInvalid ? 'error' : undefined}
-          onChange={(e) => setName(e.target.value)}
+          onChange={(e: React.ChangeEvent<HTMLInputElement>) => setName(e.target.value)}
           onPressEnter={save}
         />
         {nameInvalid && (

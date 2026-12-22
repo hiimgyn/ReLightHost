@@ -1,4 +1,4 @@
-import type { GlobalToken } from 'antd';
+import type { GlobalToken } from '../../ui';
 
 export function getFormatColor(format: string) {
   switch (format) {
@@ -8,10 +8,6 @@ export function getFormatColor(format: string) {
     case 'builtin': return 'cyan';
     default: return 'default';
   }
-}
-
-export function getAuthorLabel(author: string) {
-  return author === 'Unknown' ? 'Unknown folder' : author;
 }
 
 export function getAuthorAccent(token: GlobalToken, author: string) {

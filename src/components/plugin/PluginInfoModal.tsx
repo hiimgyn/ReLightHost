@@ -1,5 +1,5 @@
-import { Modal, Button, Tag, Typography, Space, Descriptions, Tooltip, theme, Grid } from 'antd';
-import { FolderOpen, Info, Boxes } from 'lucide-react';
+import { Modal, Button, Tag, Typography, Space, Descriptions, Tooltip, theme, Grid } from '../../ui';
+import { FolderOpen, Info, Boxes } from '../../icons';
 import type { PluginInfo } from '../../lib/types';
 import { getFormatColor } from './pluginLibraryHelpers';
 import { useTranslation } from '../../i18n';
@@ -123,7 +123,7 @@ export default function PluginInfoModal({ plugin, isOpen, onClose, onLoad }: Plu
         <Descriptions.Item
           label={
             <Space size={4}>
-              <FolderOpen size={14} />
+              <FolderOpen size={14} style={{ color: token.colorAccentAmber }} />
               <span>{t('info.filePath')}</span>
             </Space>
           }
@@ -158,7 +158,7 @@ export default function PluginInfoModal({ plugin, isOpen, onClose, onLoad }: Plu
         }}
       >
         <Space align="start" size={12}>
-          <Info size={16} style={{ color: token.colorPrimary, marginTop: 2, flexShrink: 0 }} />
+          <Info size={16} style={{ color: token.colorAccentSky, marginTop: 2, flexShrink: 0 }} />
           <Text style={{ fontSize: 12.5, lineHeight: 1.5, color: token.colorTextSecondary }}>
             {t('info.notice', { format: plugin.format.toUpperCase() })}
           </Text>

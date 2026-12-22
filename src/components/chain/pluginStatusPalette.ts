@@ -1,4 +1,4 @@
-import type { GlobalToken } from 'antd';
+import type { GlobalToken } from '../../ui';
 import type { PluginInstanceInfo, PluginStatus } from '../../lib/types';
 
 export type PluginStatusKind = 'crashed' | 'bypassed' | 'live' | 'active';

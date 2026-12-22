@@ -1,8 +1,8 @@
 import { ReactNode, useEffect, useRef, useState } from 'react';
-import { ConfigProvider, theme as antTheme, App as AntApp, Button, InputNumber, Space, Typography, Divider, Tooltip } from 'antd';
+import { ConfigProvider, theme, App, Button, InputNumber, Space, Typography, Divider, Tooltip } from '../../ui';
 import { useShallow } from 'zustand/react/shallow';
 import { getThemeTokens, applyThemeCssVars } from '../../theme';
-import { Heart } from 'lucide-react';
+import { Heart } from '../../icons';
 import Header from './Header';
 import { VUMeter } from './VUMeter';
 import { useThemeStore } from '../../stores/themeStore';
@@ -23,13 +23,13 @@ interface LayoutProps {
 
 /** Inner shell — lives inside ConfigProvider so it can read design tokens. */
 function AppShell({ children, isDark }: { children: ReactNode; isDark: boolean }) {
-  const { token } = antTheme.useToken();
+  const { token } = theme.useToken();
   const { status, fetchStatus, toggleMonitoring } = useAudioStore(useShallow((s) => ({
     status: s.status,
     fetchStatus: s.fetchStatus,
     toggleMonitoring: s.toggleMonitoring,
   })));
-  const { notification, message } = AntApp.useApp();
+  const { notification, message } = App.useApp();
   const { t } = useTranslation();
   const shownStreamError = useRef<string | null>(null);
 
@@ -99,7 +99,6 @@ function AppShell({ children, isDark }: { children: ReactNode; isDark: boolean }
 
 export default function Layout({ children }: LayoutProps) {
   const { theme } = useThemeStore();
-  const { antdLocale } = useTranslation();
 
   // Keep the dark CSS class in sync with the persisted theme value.
   useEffect(() => {
@@ -108,66 +107,15 @@ export default function Layout({ children }: LayoutProps) {
     } else {
       document.documentElement.classList.remove('dark');
     }
-    // Apply CSS variables to :root for non-AntD styles
+    // Apply shared palette tokens to the document root.
     const tokens = getThemeTokens(theme === 'dark');
     applyThemeCssVars(tokens, theme === 'dark');
   }, [theme]);
 
   const isDark = theme === 'dark';
-  // Prepare tokens and provider theme so components can reference shared values
-  const themeTokens = getThemeTokens(isDark);
-
-  const providerTheme = {
-    algorithm: isDark ? antTheme.darkAlgorithm : antTheme.defaultAlgorithm,
-    token: themeTokens,
-    components: {
-      Card: {
-        headerBg: 'transparent',
-      },
-      Button: {
-        primaryShadow: isDark
-          ? '0 4px 18px -2px rgba(99, 102, 241, 0.5)'
-          : '0 4px 14px -2px rgba(99, 102, 241, 0.35)',
-      },
-      Modal: {
-        contentBg: isDark ? '#141824' : '#ffffff',
-        headerBg: 'transparent',
-      },
-      Drawer: {
-        colorBgElevated: isDark ? '#141824' : '#ffffff',
-      },
-      Input: {
-        colorBgContainer: isDark ? '#0f121d' : '#ffffff',
-        colorBorder: isDark ? 'rgba(255, 255, 255, 0.10)' : 'rgba(99, 102, 241, 0.2)',
-        activeBorderColor: themeTokens.colorPrimary,
-        hoverBorderColor: isDark ? 'rgba(129, 140, 248, 0.45)' : 'rgba(99, 102, 241, 0.4)',
-      },
-      Select: {
-        colorBgContainer: isDark ? '#0f121d' : '#ffffff',
-        colorBorder: isDark ? 'rgba(255, 255, 255, 0.10)' : 'rgba(99, 102, 241, 0.2)',
-        optionSelectedBg: isDark ? '#1f2638' : '#eef2ff',
-      },
-      Slider: {
-        trackBg: themeTokens.colorPrimary,
-        trackHoverBg: themeTokens.colorPrimarySoft,
-        handleColor: themeTokens.colorPrimary,
-      },
-      Tooltip: {
-        colorBgSpotlight: isDark ? '#1e2436' : '#ffffff',
-        colorTextLightSolid: isDark ? '#ffffff' : 'rgba(15, 23, 42, 0.92)',
-      },
-      Descriptions: {
-        colorBorderSecondary: isDark ? 'rgba(255, 255, 255, 0.07)' : 'rgba(99, 102, 241, 0.12)',
-        colorFillAlter: isDark ? 'rgba(255, 255, 255, 0.02)' : 'rgba(99, 102, 241, 0.02)',
-      },
-    },
-  };
-
   return (
-    <ConfigProvider theme={providerTheme} locale={antdLocale}>
-      <AntApp>
-        <AppShell isDark={isDark}>{children}</AppShell>
-      </AntApp>
+    <ConfigProvider>
+      <AppShell isDark={isDark}>{children}</AppShell>
     </ConfigProvider>
   );
 }
@@ -202,7 +150,7 @@ function MiniMeter({ value, color, width = 60 }: { value: number; color: string;
 
 /** Host tempo: a number to type, and a button to tap it in. */
 function TempoControl() {
-  const { token } = antTheme.useToken();
+  const { token } = theme.useToken();
   const { t } = useTranslation();
   const [bpm, setBpm] = useState<number | null>(120);
   const taps = useRef<number[]>([]);
@@ -267,7 +215,7 @@ function Footer({ status, pluginCount, isDark }: {
   pluginCount: number;
   isDark: boolean;
 }) {
-  const { token } = antTheme.useToken();
+  const { token } = theme.useToken();
   const { t } = useTranslation();
   const [sys, setSys] = useState<SystemStats>({ cpu_percent: 0, ram_percent: 0, ram_used_mb: 0, ram_total_mb: 0 });
 
@@ -318,10 +266,13 @@ function Footer({ status, pluginCount, isDark }: {
         alignItems: 'center',
         gap: 12,
         height: 36,
+        whiteSpace: 'nowrap',
+        overflow: 'hidden',
       }}
     >
-      {/* Left: audio engine info */}
-      <Space size={0} style={{ flex: 1, minWidth: 0 }}>
+      {/* Left: audio engine info — keeps its natural width; the VU meter in
+          the middle is what gives way when the window narrows. */}
+      <Space size={0} style={{ flexShrink: 0 }}>
         <Text style={{ fontSize: 11, color: token.colorTextTertiary }}>
           {(status.sample_rate / 1000).toFixed(1)} kHz
         </Text>
@@ -345,10 +296,13 @@ function Footer({ status, pluginCount, isDark }: {
           </Text>
         </Tooltip>
         {sep}
-        <Text style={{ fontSize: 11, color: token.colorTextTertiary }}>
-          {t('footer.pluginsCount', { count: pluginCount, plural: pluginCount !== 1 ? 's' : '' })}
-        </Text>
-        {sep}
+        {/* Already shown in the chain toolbar — dropped on narrow windows. */}
+        <span className="hidden xl:inline-flex items-center">
+          <Text style={{ fontSize: 11, color: token.colorTextTertiary }}>
+            {t('footer.pluginsCount', { count: pluginCount, plural: pluginCount !== 1 ? 's' : '' })}
+          </Text>
+          {sep}
+        </span>
         <TempoControl />
       </Space>
 
@@ -367,7 +321,7 @@ function Footer({ status, pluginCount, isDark }: {
       </div>
 
       {/* Right: real-time system meters */}
-      <div style={{ flex: 1, minWidth: 0, display: 'flex', justifyContent: 'flex-end' }}>
+      <div style={{ flexShrink: 0, display: 'flex', justifyContent: 'flex-end' }}>
       <Space size={0}>
         {/* CPU meter */}
         <Tooltip title={t('footer.cpuTooltip', { percent: sys.cpu_percent.toFixed(1) })}>
@@ -394,6 +348,8 @@ function Footer({ status, pluginCount, isDark }: {
             </Text>
           </Space>
         </Tooltip>
+        {/* Credit gives its room to the VU meter on narrow windows. */}
+        <span className="hidden xl:inline-flex items-center">
         {sep}
         <Text style={{ fontSize: 11, color: token.colorTextSecondary }}>
           <Heart size={11} fill="currentColor" style={{ color: token.colorError, display: 'inline-block', verticalAlign: '-1px' }} />{' '}
@@ -415,6 +371,7 @@ function Footer({ status, pluginCount, isDark }: {
             </button>
           </Tooltip>
         </Text>
+        </span>
       </Space>
       </div>
     </footer>

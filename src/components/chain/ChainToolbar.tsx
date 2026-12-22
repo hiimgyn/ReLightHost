@@ -1,5 +1,5 @@
-import { Button, Popconfirm, Space, Tooltip, Typography, theme } from 'antd';
-import { Plus, Trash2, AudioWaveform, ArrowLeftRight } from 'lucide-react';
+import { Button, Popconfirm, Space, Tooltip, Typography, theme } from '../../ui';
+import { Plus, Trash2, AudioWaveform, ArrowLeftRight } from '../../icons';
 import type { ReactNode } from 'react';
 import { useTranslation } from '../../i18n';
 import PresetMenu from './PresetMenu';
@@ -40,14 +40,15 @@ export default function ChainToolbar({
         alignItems: 'center',
         justifyContent: 'space-between',
         gap: 16,
-        flexWrap: 'wrap',
         borderBottom: `1px solid ${token.colorBorderSecondary}`,
         background: 'rgba(0, 0, 0, 0.02)',
         flexShrink: 0,
       }}
     >
       {/* Title & Count Badge */}
-      <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+      {/* Shrinks first when the window is narrow: the subtitle and the IN
+          pill's device name ellipsize instead of the toolbar wrapping. */}
+      <div style={{ display: 'flex', alignItems: 'center', gap: 12, flex: '1 1 auto', minWidth: 0 }}>
         <div
           style={{
             width: 32,
@@ -64,8 +65,8 @@ export default function ChainToolbar({
         >
           <AudioWaveform size={17} strokeWidth={2.2} />
         </div>
-        <div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+        <div style={{ minWidth: 0, overflow: 'hidden' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, whiteSpace: 'nowrap' }}>
             <Text
               strong
               style={{
@@ -92,7 +93,7 @@ export default function ChainToolbar({
               {t('footer.pluginsCount', { count: pluginChainLength, plural: pluginChainLength !== 1 ? 's' : '' })}
             </span>
           </div>
-          <Text style={{ fontSize: 11, color: token.colorTextTertiary, display: 'block', lineHeight: 1.2, marginTop: 2 }}>
+          <Text style={{ fontSize: 11, color: token.colorTextTertiary, display: 'block', lineHeight: 1.2, marginTop: 2, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
             {t('chain.subtitle')}
           </Text>
         </div>
@@ -102,8 +103,10 @@ export default function ChainToolbar({
       {/* Middle: Reorder Hint (only shown when 2+ plugins exist) */}
       {pluginChainLength > 1 && (
         <div
+          className="hidden 2xl:inline-flex"
           style={{
-            display: 'inline-flex',
+            flexShrink: 0,
+            whiteSpace: 'nowrap',
             alignItems: 'center',
             gap: 6,
             padding: '4px 10px',
@@ -120,7 +123,7 @@ export default function ChainToolbar({
       )}
 
       {/* Action Buttons */}
-      <Space size={8} wrap align="center">
+      <Space size={8} align="center" style={{ flexShrink: 0 }}>
         {outSlot}
         <PresetMenu disabled={isChainInitializing} />
         <Tooltip title={isChainInitializing ? t('chain.preparing') : t('chain.addPlugin')}>

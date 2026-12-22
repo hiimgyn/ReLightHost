@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
-import type { InputRef } from 'antd';
-import type { MessageInstance } from 'antd/es/message/interface';
+import type { InputRef } from '../../ui';
+import type { MessageInstance } from '../../ui';
 import * as tauri from '../../lib/tauri';
 import { useTranslation } from '../../i18n';
 

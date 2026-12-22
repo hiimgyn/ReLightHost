@@ -1,5 +1,5 @@
-import { Modal, Alert } from 'antd';
-import { Mic, AlertTriangle } from 'lucide-react';
+import { Modal, Alert } from '../../../src/ui';
+import { Mic, AlertTriangle } from '../../../src/icons';
 import { useAudioStore } from '../../ui-common/host';
 import type { PluginInstanceInfo } from '../../ui-common/host';
 import { usePluginStore } from '../../ui-common/host';

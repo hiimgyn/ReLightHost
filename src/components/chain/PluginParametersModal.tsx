@@ -1,5 +1,5 @@
-import { Modal, Input, Slider, Switch, Typography, Empty, Spin, Pagination, Tooltip } from 'antd';
-import { RotateCcw } from 'lucide-react';
+import { Modal, Input, Slider, Switch, Typography, Empty, Spin, Pagination, Tooltip } from '../../ui';
+import { RotateCcw, Search } from '../../icons';
 import { useEffect, useMemo, useState } from 'react';
 import type { PluginInstanceInfo, PluginParameter } from '../../lib/types';
 import * as tauri from '../../lib/tauri';
@@ -63,11 +63,12 @@ export default function PluginParametersModal({ plugin, open, onClose }: PluginP
 
   return (
     <Modal open={open} onCancel={onClose} footer={null} title={`${plugin.name} · ${t('card.parameters')}`} width={520} destroyOnHidden>
-      <Input.Search
+      <Input
         allowClear
+        prefix={<Search size={14} />}
         placeholder={t('card.parametersSearch')}
         value={query}
-        onChange={(e) => { setQuery(e.target.value); setPage(1); }}
+        onChange={(e: React.ChangeEvent<HTMLInputElement>) => { setQuery(e.target.value); setPage(1); }}
         style={{ marginBottom: 12 }}
       />
       {error && <Text type="danger" style={{ display: 'block', marginBottom: 8 }}>{error}</Text>}

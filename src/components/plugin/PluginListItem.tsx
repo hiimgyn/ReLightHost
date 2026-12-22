@@ -1,6 +1,6 @@
 import { memo } from 'react';
-import { Button, Space, Tag, Tooltip, Typography, theme } from 'antd';
-import { Info, Plus } from 'lucide-react';
+import { Button, Space, Tag, Tooltip, Typography, theme } from '../../ui';
+import { Info, Plus } from '../../icons';
 import type { PluginInfo } from '../../lib/types';
 import { useTranslation } from '../../i18n';
 
@@ -70,7 +70,7 @@ const PluginListItem = memo(function PluginListItem({
             <Button
               type="text"
               size="small"
-              icon={<Info size={14} style={{ color: token.colorTextSecondary }} />}
+              icon={<Info size={14} style={{ color: token.colorAccentSky }} />}
               onClick={(e) => {
                 e.stopPropagation();
                 onSelect(plugin);

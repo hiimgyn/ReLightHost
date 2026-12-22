@@ -1,6 +1,6 @@
 import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { message, notification, Button } from 'antd';
+import { message, notification, Button } from './ui';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { useAudioStore } from './stores/audioStore';
 import { usePluginStore } from './stores/pluginStore';
@@ -207,7 +207,7 @@ function App() {
         const paths = await invoke<string[]>('get_startup_crash_warning');
         if (paths.length === 0) return;
         const names = paths.map((p) => p.split(/[\\/]/).pop() || p);
-        notificationApi.open({
+        notificationApi.warning({
           key: 'unclean-exit-warning',
           title: t('app.uncleanExitTitle'),
           description: t('app.uncleanExitDesc', { names: names.join(', ') }),

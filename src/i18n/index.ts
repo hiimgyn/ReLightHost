@@ -1,17 +1,20 @@
-import enUS from 'antd/locale/en_US';
-import viVN from 'antd/locale/vi_VN';
 import { useLocaleStore } from '../stores/localeStore';
 import { en } from './en';
 import { vi } from './vi';
-import type { SupportedLocale, TranslationSchema } from './types';
+import { zh } from './zh';
+import { ja } from './ja';
+import { ko } from './ko';
+import { es } from './es';
+import { fr } from './fr';
+import { de } from './de';
+import { pt } from './pt';
+import { LOCALES, type SupportedLocale, type TranslationSchema } from './types';
 
-export { en, vi };
+export { en, vi, LOCALES };
 export type { SupportedLocale, TranslationSchema };
-export { enUS, viVN };
 
 export const dictionaries: Record<SupportedLocale, TranslationSchema> = {
-  en,
-  vi,
+  en, vi, zh, ja, ko, es, fr, de, pt,
 };
 
 export type TranslationKey = {
@@ -45,20 +48,16 @@ export function getTranslation(
 }
 
 export function useTranslation() {
-  const { locale, setLocale, toggleLocale } = useLocaleStore();
+  const { locale, setLocale } = useLocaleStore();
 
   const t = (key: TranslationKey, params?: Record<string, string | number>): string => {
     return getTranslation(locale, key, params);
   };
 
-  const antdLocale = locale === 'vi' ? viVN : enUS;
-
   return {
     t,
     locale,
     setLocale,
-    toggleLocale,
-    antdLocale,
     dict: dictionaries[locale] || dictionaries.en,
   };
 }

@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react';
-import { Modal, Switch, Space, Typography, Button, Select, Tabs, theme, message } from 'antd';
+import { Modal, Switch, Space, Typography, Button, Select, Tabs, theme, message } from '../../ui';
 import { 
   Settings2, 
   Info,
@@ -8,12 +8,13 @@ import {
   ExternalLink,
   Sliders,
   Keyboard,
-} from 'lucide-react';
+} from '../../icons';
 import { invoke } from '@tauri-apps/api/core';
 import { getVersion } from '@tauri-apps/api/app';
 import { APP_AUTHOR, APP_GITHUB_URL, APP_NAME } from '../../lib/appInfo';
 import { openExternalUrl } from '../../lib/tauri';
-import { useTranslation } from '../../i18n';
+import { useTranslation, LOCALES } from '../../i18n';
+import type { SupportedLocale } from '../../i18n';
 import ControlSettings from './ControlSettings';
 
 const { Text, Paragraph } = Typography;
@@ -169,17 +170,17 @@ export default function AppSettings({ isOpen, onClose }: AppSettingsProps) {
     display: 'flex',
     justifyContent: 'space-between',
     alignItems: 'center',
-    padding: '10px 14px',
-    background: token.colorBgContainer,
-    borderRadius: 8,
-    border: `1px solid ${token.colorBorderSecondary}`,
+    padding: '11px 15px',
+    background: 'var(--rh-settings-glass-row)',
+    borderRadius: 13,
+    border: '1px solid var(--rh-settings-glass-border)',
     transition: 'all 160ms ease',
   };
 
   const generalTab = (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 4 }}>
       {/* Language */}
-      <div style={settingRowStyle}>
+      <div className="rh-settings-row" style={settingRowStyle}>
         <div style={{ flex: 1, paddingRight: 16 }}>
           <Text strong style={{ fontSize: 13 }}>{t('appSettings.language')}</Text>
           <Paragraph type="secondary" style={{ marginBottom: 0, fontSize: 11.5 }}>
@@ -188,17 +189,14 @@ export default function AppSettings({ isOpen, onClose }: AppSettingsProps) {
         </div>
         <Select
           value={locale}
-          onChange={(val) => setLocale(val)}
+          onChange={(val: SupportedLocale) => setLocale(val)}
           style={{ width: 140 }}
-          options={[
-            { value: 'en', label: t('appSettings.languageEnglish') },
-            { value: 'vi', label: t('appSettings.languageVietnamese') },
-          ]}
+          options={LOCALES.map((l) => ({ value: l.code, label: l.name }))}
         />
       </div>
 
       {/* Run on Startup */}
-      <div style={settingRowStyle}>
+      <div className="rh-settings-row" style={settingRowStyle}>
         <div style={{ flex: 1, paddingRight: 16 }}>
           <Text strong style={{ fontSize: 13 }}>{t('appSettings.runOnStartup')}</Text>
           <Paragraph type="secondary" style={{ marginBottom: 0, fontSize: 11.5 }}>
@@ -209,7 +207,7 @@ export default function AppSettings({ isOpen, onClose }: AppSettingsProps) {
       </div>
 
       {/* Show Window on Startup */}
-      <div style={{ ...settingRowStyle, opacity: runOnStartup ? 1 : 0.55 }}>
+      <div className="rh-settings-row" style={{ ...settingRowStyle, opacity: runOnStartup ? 1 : 0.55 }}>
         <div style={{ flex: 1, paddingRight: 16 }}>
           <Text strong style={{ fontSize: 13 }}>{t('appSettings.showOnStartup')}</Text>
           <Paragraph type="secondary" style={{ marginBottom: 0, fontSize: 11.5 }}>
@@ -224,7 +222,7 @@ export default function AppSettings({ isOpen, onClose }: AppSettingsProps) {
       </div>
 
       {/* Minimize to Tray */}
-      <div style={settingRowStyle}>
+      <div className="rh-settings-row" style={settingRowStyle}>
         <div style={{ flex: 1, paddingRight: 16 }}>
           <Text strong style={{ fontSize: 13 }}>{t('appSettings.minimizeToTray')}</Text>
           <Paragraph type="secondary" style={{ marginBottom: 0, fontSize: 11.5 }}>
@@ -235,7 +233,7 @@ export default function AppSettings({ isOpen, onClose }: AppSettingsProps) {
       </div>
 
       {/* Parallel VST3 Loading (experimental) */}
-      <div style={settingRowStyle}>
+      <div className="rh-settings-row" style={settingRowStyle}>
         <div style={{ flex: 1, paddingRight: 16 }}>
           <Text strong style={{ fontSize: 13 }}>{t('appSettings.parallelVst3Loading')}</Text>
           <Paragraph type="secondary" style={{ marginBottom: 0, fontSize: 11.5 }}>
@@ -246,7 +244,7 @@ export default function AppSettings({ isOpen, onClose }: AppSettingsProps) {
       </div>
 
       {/* WASAPI exclusive mode */}
-      <div style={settingRowStyle}>
+      <div className="rh-settings-row" style={settingRowStyle}>
         <div style={{ flex: 1, paddingRight: 16 }}>
           <Text strong style={{ fontSize: 13 }}>{t('appSettings.wasapiExclusive')}</Text>
           <Paragraph type="secondary" style={{ marginBottom: 0, fontSize: 11.5 }}>
@@ -261,7 +259,7 @@ export default function AppSettings({ isOpen, onClose }: AppSettingsProps) {
   const aboutTab = (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginTop: 4 }}>
       {/* App Identity Banner */}
-      <div
+      <div className="rh-settings-about-card"
         style={{
           padding: '12px 14px',
           background: token.colorBgContainer,
@@ -316,7 +314,7 @@ export default function AppSettings({ isOpen, onClose }: AppSettingsProps) {
       </div>
 
       {/* Updates Section */}
-      <div
+      <div className="rh-settings-about-card"
         style={{
           padding: '12px 14px',
           background: token.colorBgContainer,
@@ -346,7 +344,7 @@ export default function AppSettings({ isOpen, onClose }: AppSettingsProps) {
           ) : updateInfo !== null ? (
             <Text type="secondary" style={{ fontSize: 11.5 }}>{t('appSettings.upToDate')}</Text>
           ) : (
-            <Text type="secondary" style={{ fontSize: 11.5 }}>ReLightHost update channel</Text>
+            <Text type="secondary" style={{ fontSize: 11.5 }}>{t('appSettings.updateChannel')}</Text>
           )}
         </div>
 
@@ -381,7 +379,7 @@ export default function AppSettings({ isOpen, onClose }: AppSettingsProps) {
       key: 'general',
       label: (
         <Space size={6}>
-          <Sliders size={14} />
+          <Sliders size={14} style={{ color: token.colorAccentTeal }} />
           <span>{t('appSettings.general') || 'General'}</span>
         </Space>
       ),
@@ -391,7 +389,7 @@ export default function AppSettings({ isOpen, onClose }: AppSettingsProps) {
       key: 'control',
       label: (
         <Space size={6}>
-          <Keyboard size={14} />
+          <Keyboard size={14} style={{ color: token.colorAccentSky }} />
           <span>{t('control.tab')}</span>
         </Space>
       ),
@@ -401,7 +399,7 @@ export default function AppSettings({ isOpen, onClose }: AppSettingsProps) {
       key: 'about',
       label: (
         <Space size={6}>
-          <Info size={14} />
+          <Info size={14} style={{ color: token.colorAccentPink }} />
           <span>{t('appSettings.about')}</span>
         </Space>
       ),
@@ -411,6 +409,7 @@ export default function AppSettings({ isOpen, onClose }: AppSettingsProps) {
 
   return (
     <Modal
+      className="rh-settings-modal"
       title={
         <Space size={12} align="center">
           <div
@@ -425,7 +424,7 @@ export default function AppSettings({ isOpen, onClose }: AppSettingsProps) {
               border: `1px solid ${token.colorPrimary}38`,
             }}
           >
-            <Settings2 size={16} style={{ color: token.colorPrimary }} />
+            <Settings2 size={16} style={{ color: token.colorAccentPink }} />
           </div>
           <div>
             <Text strong style={{ fontSize: 15, display: 'block', lineHeight: 1.2, color: token.colorText }}>
@@ -443,7 +442,7 @@ export default function AppSettings({ isOpen, onClose }: AppSettingsProps) {
       centered
       styles={{
         body: {
-          padding: '4px 18px 16px',
+          padding: '6px 20px 20px',
         },
       }}
       footer={null}

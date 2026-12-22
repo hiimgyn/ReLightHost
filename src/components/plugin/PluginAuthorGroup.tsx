@@ -1,8 +1,8 @@
-import { Space, Tag, Typography, theme } from 'antd';
-import { Layers, ChevronDown, ChevronRight } from 'lucide-react';
+import { Space, Tag, Typography, theme } from '../../ui';
+import { Layers, ChevronDown, ChevronRight } from '../../icons';
 import type { PluginInfo } from '../../lib/types';
 import PluginListItem from './PluginListItem';
-import { getAuthorAccent, getAuthorLabel, getFormatColor } from './pluginLibraryHelpers';
+import { getAuthorAccent, getFormatColor } from './pluginLibraryHelpers';
 import { useTranslation } from '../../i18n';
 
 const { Text } = Typography;
@@ -68,7 +68,7 @@ export default function PluginAuthorGroup({
           </div>
           <div style={{ minWidth: 0, flex: 1, display: 'flex', flexDirection: 'column', gap: 2 }}>
             <Space size={6} align="center" style={{ minWidth: 0 }}>
-              <Text strong style={{ maxWidth: 320, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{getAuthorLabel(author)}</Text>
+              <Text strong style={{ maxWidth: 320, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{author === 'Unknown' ? t('info.unknownDeveloper') : author}</Text>
               <Tag style={{ margin: 0, fontSize: 11 }}>{group.length}</Tag>
             </Space>
             <Text type="secondary" style={{ fontSize: 11, lineHeight: 1.2 }}>

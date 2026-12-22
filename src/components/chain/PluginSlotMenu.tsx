@@ -1,6 +1,6 @@
 import { useState } from 'react';
-import { App, Button, Popover, Segmented, Slider, Switch, Tooltip, theme } from 'antd';
-import { Bookmark, SlidersHorizontal } from 'lucide-react';
+import { App, Button, Popover, Segmented, Slider, Switch, Tooltip, theme } from '../../ui';
+import { Bookmark, Faders } from '../../icons';
 import type { PluginInstanceInfo } from '../../lib/types';
 import * as tauri from '../../lib/tauri';
 import { usePluginStore } from '../../stores/pluginStore';
@@ -86,7 +86,7 @@ export default function PluginSlotMenu({ plugin, disabled }: { plugin: PluginIns
           <div style={{ fontSize: 11, lineHeight: 1.35, marginTop: 2, color: token.colorTextTertiary }}>{t('card.isolateHint')}</div>
         </div>
       )}
-      <Button size="small" block icon={<Bookmark size={13} />} onClick={() => { setOpen(false); setPresetsOpen(true); }}>
+      <Button size="small" block icon={<Bookmark size={13} style={{ color: token.colorAccentAmber }} />} onClick={() => { setOpen(false); setPresetsOpen(true); }}>
         {t('card.pluginPresets')}
       </Button>
     </div>
@@ -109,11 +109,12 @@ export default function PluginSlotMenu({ plugin, disabled }: { plugin: PluginIns
         }}
       >
         <Tooltip title={open ? '' : t('card.slotMenu')}>
-          <SlidersHorizontal
+          <Faders
             size={12}
             role="button"
             aria-label={t('card.slotMenu')}
-            style={{ color: changed ? token.colorPrimary : token.colorTextQuaternary, cursor: 'pointer', flexShrink: 0, marginTop: 2 }}
+            className={`rh-card-icon${changed ? ' is-on' : ''}`}
+            style={{ color: token.colorPrimary, cursor: 'pointer', flexShrink: 0, marginTop: 2 }}
           />
         </Tooltip>
       </Popover>

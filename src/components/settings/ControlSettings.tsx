@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Button, Input, Select, Typography, theme, message } from 'antd';
+import { Button, Input, Select, Typography, message } from '../../ui';
 import { listen } from '@tauri-apps/api/event';
-import { Trash2, X } from 'lucide-react';
+import { Trash2, X } from '../../icons';
 import { useTranslation } from '../../i18n';
 import type { TranslationKey } from '../../i18n';
 import { usePluginStore } from '../../stores/pluginStore';
@@ -61,7 +61,6 @@ const triggerLabel = (t: MidiTrigger) =>
 
 export default function ControlSettings({ isOpen }: { isOpen: boolean }) {
   const { t } = useTranslation();
-  const { token } = theme.useToken();
   const chain = usePluginStore((s) => s.pluginChain);
 
   const [settings, setSettings] = useState<ControlSettingsData | null>(null);
@@ -160,12 +159,12 @@ export default function ControlSettings({ isOpen }: { isOpen: boolean }) {
   };
 
   const cardStyle: React.CSSProperties = {
-    padding: '10px 14px',
-    background: token.colorBgContainer,
-    borderRadius: 8,
-    border: `1px solid ${token.colorBorderSecondary}`,
+    padding: '13px 14px',
+    background: 'var(--rh-settings-glass-row)',
+    borderRadius: 14,
+    border: '1px solid var(--rh-settings-glass-border)',
   };
-  const rowStyle: React.CSSProperties = { display: 'flex', alignItems: 'center', gap: 8, marginTop: 8 };
+  const rowStyle: React.CSSProperties = { display: 'flex', alignItems: 'center', gap: 9, marginTop: 9 };
 
   const midiStatus = settings?.midi_status;
   const midiInput = settings?.midi_input ?? null;
@@ -180,9 +179,9 @@ export default function ControlSettings({ isOpen }: { isOpen: boolean }) {
   ];
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 4, maxHeight: '62vh', overflowY: 'auto' }}>
+    <div className="rh-control-settings" style={{ display: 'flex', flexDirection: 'column', gap: 10, marginTop: 4, maxHeight: '62vh', overflowY: 'auto', padding: '1px 2px 5px' }}>
       {/* Global hotkeys */}
-      <div style={cardStyle}>
+      <div className="rh-control-card" style={cardStyle}>
         <Text strong style={{ fontSize: 13 }}>{t('control.hotkeys')}</Text>
         <Paragraph type="secondary" style={{ marginBottom: 0, fontSize: 11.5 }}>{t('control.hotkeysDesc')}</Paragraph>
         {ACTIONS.map(({ action, label }) => {
@@ -191,7 +190,7 @@ export default function ControlSettings({ isOpen }: { isOpen: boolean }) {
           const failure = hotkeyFailures[action];
           return (
             <div key={action}>
-              <div style={rowStyle}>
+              <div className="rh-control-row" style={rowStyle}>
                 <Text style={{ flex: 1, fontSize: 12.5 }}>{t(label)}</Text>
                 <Input
                   readOnly
@@ -201,7 +200,7 @@ export default function ControlSettings({ isOpen }: { isOpen: boolean }) {
                   value={prettyAccelerator(value)}
                   placeholder={t('control.hotkeyPlaceholder')}
                   aria-label={t(label)}
-                  onKeyDown={(e) => {
+                  onKeyDown={(e: React.KeyboardEvent<HTMLInputElement>) => {
                     if (e.key === 'Tab') return; // keep keyboard navigation working
                     e.preventDefault();
                     const accelerator = acceleratorFromEvent(e);
@@ -231,7 +230,7 @@ export default function ControlSettings({ isOpen }: { isOpen: boolean }) {
       </div>
 
       {/* MIDI control */}
-      <div style={cardStyle}>
+      <div className="rh-control-card" style={cardStyle}>
         <Text strong style={{ fontSize: 13 }}>{t('control.midi')}</Text>
         <Paragraph type="secondary" style={{ marginBottom: 0, fontSize: 11.5 }}>{t('control.midiDesc')}</Paragraph>
         <div style={rowStyle}>
@@ -241,7 +240,7 @@ export default function ControlSettings({ isOpen }: { isOpen: boolean }) {
             style={{ width: 230 }}
             value={midiInput ?? MIDI_OFF}
             options={deviceOptions}
-            onOpenChange={(open) => { if (open) rescanMidi(); }}
+            onOpenChange={(open: boolean) => { if (open) rescanMidi(); }}
             onChange={selectMidiInput}
           />
         </div>

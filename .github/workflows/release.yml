@@ -55,7 +55,9 @@ jobs:
           $sdk = $sdk -replace '\\', '/'
           "CPAL_ASIO_DIR=$sdk" >> $env:GITHUB_ENV
           "CXXFLAGS=-I$sdk" >> $env:GITHUB_ENV
-          "BINDGEN_EXTRA_CLANG_ARGS=-I$sdk" >> $env:GITHUB_ENV
+          # The runner's libclang can be older than its MSVC STL accepts
+          # (error STL1000); bindgen only needs the ASIO declarations.
+          "BINDGEN_EXTRA_CLANG_ARGS=-I$sdk -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH" >> $env:GITHUB_ENV
 
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2

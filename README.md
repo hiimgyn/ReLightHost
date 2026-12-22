@@ -158,6 +158,8 @@ Input and output on different devices run on different clocks; the output side r
 $env:CPAL_ASIO_DIR = "C:\ASIO_SDK"
 ```
 
+With Steinberg's current SDK download, also add the SDK root to the include path, since its headers include each other relative to it: set `CXXFLAGS` and `BINDGEN_EXTRA_CLANG_ARGS` to `-IC:/ASIO_SDK` (forward slashes).
+
 ---
 
 ## Plugin Support

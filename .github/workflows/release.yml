@@ -37,6 +37,26 @@ jobs:
         with:
           targets: x86_64-pc-windows-msvc
 
+      # Steinberg's current ASIO SDK includes its own headers relative to the
+      # SDK root ("host/pc/asiolist.h"), which asio-sys 0.4 does not put on
+      # the include path (it adds host/, host/pc/ and common/ only). Fetch
+      # the SDK here and add its root for both cl.exe and bindgen.
+      - name: Fetch ASIO SDK
+        shell: pwsh
+        run: |
+          $zip = "$env:RUNNER_TEMP\asiosdk.zip"
+          curl.exe -sSL --fail --retry 3 -o $zip https://www.steinberg.net/asiosdk
+          # System32's bsdtar reads zip; Git's GNU tar (first on PATH) does not.
+          & "$env:SystemRoot\System32\tar.exe" -xf $zip -C $env:RUNNER_TEMP
+          $sdk = (Get-ChildItem $env:RUNNER_TEMP -Directory |
+            Where-Object { Test-Path "$($_.FullName)\common\asio.h" } |
+            Select-Object -First 1).FullName
+          if (-not $sdk) { Write-Error "ASIO SDK not found after extraction"; exit 1 }
+          $sdk = $sdk -replace '\\', '/'
+          "CPAL_ASIO_DIR=$sdk" >> $env:GITHUB_ENV
+          "CXXFLAGS=-I$sdk" >> $env:GITHUB_ENV
+          "BINDGEN_EXTRA_CLANG_ARGS=-I$sdk" >> $env:GITHUB_ENV
+
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
         with:

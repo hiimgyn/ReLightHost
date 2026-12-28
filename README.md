@@ -44,7 +44,7 @@ VST3, VST2, and CLAP hosting are all implemented as raw FFI against each format'
 | Remote control | Global hotkeys and MIDI (CC / note / program change, with learn) for mute, bypass and plugin parameters |
 | Session restore | Restore audio settings and plugin state on launch |
 | Auto-save | Structural chain changes are persisted automatically |
-| System tray | Minimize to tray, restore from the tray, and a full iconized tray menu (mute/monitor-output toggles reflect live state, one-click Reload Audio) |
+| System tray | Minimize to tray, click the tray icon to mute/unmute, double-click to open the window, optional icon border in any color, and a full iconized tray menu (mute/monitor-output toggles reflect live state, one-click Reload Audio) |
 | Startup options | Windows startup registration and show-hidden behavior on launch |
 | Theme support | Persistent dark and light themes, each with its own animated loading screen (moonlit night / sunny sky) |
 | 9 languages | English, Tiếng Việt, 简体中文, 日本語, 한국어, Español, Français, Deutsch, Português — follows the system language on first run, switchable from the header |

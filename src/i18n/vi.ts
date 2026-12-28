@@ -274,6 +274,8 @@ export const vi: TranslationSchema = {
     showOnStartupDesc: 'Khi bật, cửa sổ ứng dụng sẽ xuất hiện sau khi đăng nhập. Khi tắt, ứng dụng khởi động ẩn dưới khay hệ thống.',
     minimizeToTray: 'Thu nhỏ xuống khay hệ thống',
     minimizeToTrayDesc: 'Giữ ReLightHost chạy ngầm khi nhấn nút đóng cửa sổ',
+    trayBorder: 'Viền biểu tượng khay',
+    trayBorderDesc: 'Đường viền quanh biểu tượng ở khay hệ thống. Nhấn một lần để tắt/bật tiếng, nhấn đúp để mở cửa sổ.',
     language: 'Ngôn ngữ',
     languageDesc: 'Chọn ngôn ngữ hiển thị của ứng dụng',
     languageEnglish: 'English (Tiếng Anh)',

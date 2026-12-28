@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { Modal, Switch, Space, Typography, Button, Select, Tabs, theme, message } from '../../ui';
 import { 
   Settings2, 
@@ -42,6 +42,8 @@ export default function AppSettings({ isOpen, onClose }: AppSettingsProps) {
   const [runOnStartup, setRunOnStartup] = useState(() => readCachedBool(KEYS.startup, false));
   const [showAppOnStartup, setShowAppOnStartup] = useState(() => readCachedBool(KEYS.showOnStartup, true));
   const [minimizeToTray, setMinimizeToTray] = useState(() => readCachedBool(KEYS.minimize, false));
+  const [trayBorder, setTrayBorder] = useState({ enabled: true, color: '#ffffff' });
+  const trayBorderSave = useRef<number | undefined>(undefined);
   const [parallelVst3Loading, setParallelVst3LoadingState] = useState(() => readCachedBool(KEYS.parallelVst3Loading, false));
   const [wasapiExclusive, setWasapiExclusive] = useState(() => readCachedBool(KEYS.wasapiExclusive, false));
   const [appVersion, setAppVersion] = useState('');
@@ -64,6 +66,9 @@ export default function AppSettings({ isOpen, onClose }: AppSettingsProps) {
   }, [isOpen]);
 
   const loadSettings = async () => {
+    invoke<string | null>('get_tray_border_color')
+      .then((color) => setTrayBorder((prev) => ({ enabled: color !== null, color: color ?? prev.color })))
+      .catch((error) => console.error('Failed to load tray border color:', error));
     try {
       const [startupEnabled, minimizeEnabled, showOnStartupEnabled, parallelVst3Enabled, wasapiExclusiveEnabled] = await Promise.all([
         invoke<boolean>('is_startup_enabled'),
@@ -118,6 +123,16 @@ export default function AppSettings({ isOpen, onClose }: AppSettingsProps) {
     KEYS.minimize,
     'enabled',
   );
+
+  // The color picker fires on every drag step; save only once it settles.
+  const handleTrayBorderChange = (next: { enabled: boolean; color: string }) => {
+    setTrayBorder(next);
+    window.clearTimeout(trayBorderSave.current);
+    trayBorderSave.current = window.setTimeout(() => {
+      invoke('set_tray_border_color', { color: next.enabled ? next.color : null })
+        .catch((error) => console.error('Failed to save tray border color:', error));
+    }, 150);
+  };
 
   const handleShowAppOnStartupToggle = makeToggleHandler(
     setShowAppOnStartup as React.Dispatch<React.SetStateAction<boolean>>,
@@ -230,6 +245,38 @@ export default function AppSettings({ isOpen, onClose }: AppSettingsProps) {
           </Paragraph>
         </div>
         <Switch checked={minimizeToTray} onChange={handleMinimizeToggle} />
+      </div>
+
+      {/* Tray icon border */}
+      <div className="rh-settings-row" style={settingRowStyle}>
+        <div style={{ flex: 1, paddingRight: 16 }}>
+          <Text strong style={{ fontSize: 13 }}>{t('appSettings.trayBorder')}</Text>
+          <Paragraph type="secondary" style={{ marginBottom: 0, fontSize: 11.5 }}>
+            {t('appSettings.trayBorderDesc')}
+          </Paragraph>
+        </div>
+        <Space size={10}>
+          <input
+            type="color"
+            aria-label={t('appSettings.trayBorder')}
+            value={trayBorder.color}
+            disabled={!trayBorder.enabled}
+            onChange={(e) => handleTrayBorderChange({ enabled: true, color: e.target.value })}
+            style={{
+              width: 34,
+              height: 24,
+              padding: 0,
+              border: 0,
+              background: 'transparent',
+              cursor: trayBorder.enabled ? 'pointer' : 'default',
+              opacity: trayBorder.enabled ? 1 : 0.4,
+            }}
+          />
+          <Switch
+            checked={trayBorder.enabled}
+            onChange={(enabled: boolean) => handleTrayBorderChange({ ...trayBorder, enabled })}
+          />
+        </Space>
       </div>
 
       {/* Parallel VST3 Loading (experimental) */}

@@ -287,6 +287,8 @@ export interface HostSchema {
     showOnStartupDesc: string;
     minimizeToTray: string;
     minimizeToTrayDesc: string;
+    trayBorder: string;
+    trayBorderDesc: string;
     language: string;
     languageDesc: string;
     languageEnglish: string;

@@ -272,6 +272,8 @@ export const zh: TranslationSchema = {
     showOnStartupDesc: '开启后，登录系统后会显示应用窗口。关闭后，应用启动时隐藏在系统托盘中。',
     minimizeToTray: '最小化到系统托盘',
     minimizeToTrayDesc: '关闭窗口后让 ReLightHost 继续在后台运行',
+    trayBorder: '托盘图标边框',
+    trayBorderDesc: '托盘图标周围的描边。单击切换静音，双击打开窗口。',
     language: '语言',
     languageDesc: '选择应用的显示语言',
     languageEnglish: 'English (US)',

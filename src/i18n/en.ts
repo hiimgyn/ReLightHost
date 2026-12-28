@@ -274,6 +274,8 @@ export const en: TranslationSchema = {
     showOnStartupDesc: 'When enabled, the app window appears after login. When disabled, it starts hidden in the system tray.',
     minimizeToTray: 'Minimize to System Tray',
     minimizeToTrayDesc: 'Keep ReLightHost running in the background when closed',
+    trayBorder: 'Tray icon border',
+    trayBorderDesc: 'Outline around the tray icon. Click the icon to mute or unmute, double-click to open the window.',
     language: 'Language',
     languageDesc: 'Choose application display language',
     languageEnglish: 'English (US)',

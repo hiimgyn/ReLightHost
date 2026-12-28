@@ -1,6 +1,6 @@
 [package]
 name = "ReLightHost"
-version = "3.2.0"
+version = "3.2.1"
 description = "VST/VST3/CLAP Host"
 authors = ["HiimGyn"]
 license = "GPL-3.0-or-later"
@@ -79,6 +79,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_LibraryLoader",     # GetModuleHandleW
     "Win32_System_Threading",         # GetCurrentThreadId, PostThreadMessageW
     "Win32_UI_WindowsAndMessaging",   # CreateWindowExW, WNDCLASSW, WM_* constants
+    "Win32_UI_Input_KeyboardAndMouse", # GetDoubleClickTime (tray clicks)
     "Win32_Graphics_Gdi",             # RedrawWindow, InvalidateRect
     "Win32_UI_HiDpi",                 # GetDpiForWindow (DPI scale factor)
     "Win32_Media",                    # timeBeginPeriod, timeEndPeriod

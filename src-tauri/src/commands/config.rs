@@ -37,6 +37,29 @@ pub fn set_minimize_to_tray(state: tauri::State<AppState>, enabled: bool) -> Res
 }
 
 #[tauri::command]
+pub fn get_tray_border_color(state: tauri::State<AppState>) -> Option<String> {
+    state.config_manager.get_tray_border_color()
+}
+
+/// `color` is `#rrggbb`, or None for no outline. Applies immediately.
+#[tauri::command]
+pub fn set_tray_border_color(
+    app: tauri::AppHandle<tauri::Wry>,
+    state: tauri::State<AppState>,
+    color: Option<String>,
+) -> Result<(), String> {
+    if let Some(c) = &color {
+        crate::bootstrap::tray::parse_hex_color(c).ok_or_else(|| format!("Invalid color: {c}"))?;
+    }
+    state
+        .config_manager
+        .set_tray_border_color(color)
+        .map_err(|e| format!("Failed to save tray_border_color: {}", e))?;
+    crate::bootstrap::tray::refresh_tray_icon(&app, state.audio_manager.is_muted());
+    Ok(())
+}
+
+#[tauri::command]
 pub fn get_show_app_on_startup(state: tauri::State<AppState>) -> bool {
     state.config_manager.get_show_app_on_startup()
 }

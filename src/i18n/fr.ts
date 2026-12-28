@@ -272,6 +272,8 @@ export const fr: TranslationSchema = {
     showOnStartupDesc: 'Activé : la fenêtre s\'affiche après l\'ouverture de session. Désactivé : l\'application démarre masquée dans la zone de notification.',
     minimizeToTray: 'Réduire dans la zone de notification',
     minimizeToTrayDesc: 'Garder ReLightHost actif en arrière-plan à la fermeture',
+    trayBorder: 'Bordure de l’icône de notification',
+    trayBorderDesc: 'Contour de l’icône dans la zone de notification. Un clic coupe ou rétablit le son, un double-clic ouvre la fenêtre.',
     language: 'Langue',
     languageDesc: 'Choisir la langue d\'affichage de l\'application',
     languageEnglish: 'English (US)',

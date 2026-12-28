@@ -272,6 +272,8 @@ export const es: TranslationSchema = {
     showOnStartupDesc: 'Si está activado, la ventana aparece tras iniciar sesión. Si está desactivado, la app se inicia oculta en la bandeja del sistema.',
     minimizeToTray: 'Minimizar a la bandeja del sistema',
     minimizeToTrayDesc: 'Mantiene ReLightHost en segundo plano al cerrar la ventana',
+    trayBorder: 'Borde del icono de la bandeja',
+    trayBorderDesc: 'Contorno del icono de la bandeja. Un clic silencia o reactiva el audio; doble clic abre la ventana.',
     language: 'Idioma',
     languageDesc: 'Elige el idioma de la aplicación',
     languageEnglish: 'English (US)',

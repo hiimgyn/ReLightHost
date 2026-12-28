@@ -272,6 +272,8 @@ export const de: TranslationSchema = {
     showOnStartupDesc: 'Wenn aktiviert, erscheint das Fenster nach der Anmeldung. Wenn deaktiviert, startet die App versteckt im Infobereich.',
     minimizeToTray: 'In den Infobereich minimieren',
     minimizeToTrayDesc: 'ReLightHost läuft nach dem Schließen im Hintergrund weiter',
+    trayBorder: 'Rahmen des Infobereich-Symbols',
+    trayBorderDesc: 'Umrandung des Symbols im Infobereich. Klicken schaltet stumm oder wieder laut, Doppelklick öffnet das Fenster.',
     language: 'Sprache',
     languageDesc: 'Anzeigesprache der Anwendung wählen',
     languageEnglish: 'English (US)',

@@ -7,6 +7,7 @@ use parking_lot::RwLock;
 use crate::audio::types::AudioConfig;
 
 fn default_true() -> bool { true }
+fn default_tray_border() -> Option<String> { Some("#ffffff".into()) }
 fn default_tempo() -> f64 { crate::plugins::core::transport::TEMPO_BPM }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -15,6 +16,9 @@ pub struct AppConfig {
     pub custom_scan_paths: Vec<String>,
     #[serde(default)]
     pub minimize_to_tray: bool,
+    /// Outline drawn around the tray icon, as `#rrggbb`. None: no outline.
+    #[serde(default = "default_tray_border")]
+    pub tray_border_color: Option<String>,
     #[serde(default = "default_true")]
     pub show_app_on_startup: bool,
     /// No longer has an effect: every VST3/VST2/CLAP plugin is created on
@@ -67,6 +71,7 @@ impl Default for AppConfig {
         Self {
             custom_scan_paths: Vec::new(),
             minimize_to_tray: false,
+            tray_border_color: default_tray_border(),
             show_app_on_startup: true,
             parallel_vst3_loading: false,
             wasapi_exclusive: false,
@@ -134,6 +139,17 @@ impl ConfigManager {
     pub fn set_minimize_to_tray(&self, enabled: bool) -> Result<()> {
         let mut config = self.config.write();
         config.minimize_to_tray = enabled;
+        self.save_config(&config)?;
+        Ok(())
+    }
+
+    pub fn get_tray_border_color(&self) -> Option<String> {
+        self.config.read().tray_border_color.clone()
+    }
+
+    pub fn set_tray_border_color(&self, color: Option<String>) -> Result<()> {
+        let mut config = self.config.write();
+        config.tray_border_color = color;
         self.save_config(&config)?;
         Ok(())
     }
@@ -322,6 +338,16 @@ mod tests {
         assert!(reloaded.wasapi_exclusive);
         let old: AppConfig = serde_json::from_str(r#"{"custom_scan_paths":[]}"#).unwrap();
         assert!(!old.wasapi_exclusive, "configs saved before this setting existed stay shared");
+    }
+
+    #[test]
+    fn tray_border_is_white_in_old_configs_and_stays_off_once_disabled() {
+        let old: AppConfig = serde_json::from_str(r#"{"custom_scan_paths":[]}"#).unwrap();
+        assert_eq!(old.tray_border_color.as_deref(), Some("#ffffff"));
+        let (scratch, manager) = scratch_manager();
+        manager.set_tray_border_color(None).unwrap();
+        let reloaded: AppConfig = serde_json::from_str(&fs::read_to_string(&scratch.0).unwrap()).unwrap();
+        assert_eq!(reloaded.tray_border_color, None);
     }
 
     #[test]

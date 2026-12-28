@@ -225,6 +225,8 @@ pub fn run() {
             commands::config::remove_custom_scan_path,
             commands::config::get_minimize_to_tray,
             commands::config::set_minimize_to_tray,
+            commands::config::get_tray_border_color,
+            commands::config::set_tray_border_color,
             commands::config::get_show_app_on_startup,
             commands::config::set_show_app_on_startup,
             commands::startup::is_startup_enabled,

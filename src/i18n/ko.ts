@@ -272,6 +272,8 @@ export const ko: TranslationSchema = {
     showOnStartupDesc: '켜면 로그인 후 앱 창이 나타납니다. 끄면 시스템 트레이에 숨겨진 채로 시작합니다.',
     minimizeToTray: '시스템 트레이로 최소화',
     minimizeToTrayDesc: '창을 닫아도 ReLightHost를 백그라운드에서 계속 실행합니다',
+    trayBorder: '트레이 아이콘 테두리',
+    trayBorderDesc: '트레이 아이콘 둘레의 테두리입니다. 클릭하면 음소거를 전환하고, 두 번 클릭하면 창을 엽니다.',
     language: '언어',
     languageDesc: '앱 표시 언어를 선택합니다',
     languageEnglish: 'English (US)',

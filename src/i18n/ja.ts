@@ -272,6 +272,8 @@ export const ja: TranslationSchema = {
     showOnStartupDesc: 'オンの場合、ログイン後にアプリのウィンドウが表示されます。オフの場合、システムトレイに隠れた状態で起動します。',
     minimizeToTray: 'システムトレイに最小化',
     minimizeToTrayDesc: 'ウィンドウを閉じても ReLightHost をバックグラウンドで実行し続けます',
+    trayBorder: 'トレイアイコンの縁取り',
+    trayBorderDesc: 'トレイアイコンの周りの縁取りです。クリックでミュートを切り替え、ダブルクリックでウィンドウを開きます。',
     language: '言語',
     languageDesc: 'アプリの表示言語を選択',
     languageEnglish: 'English (US)',

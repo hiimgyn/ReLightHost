@@ -1,6 +1,6 @@
 {
   "productName": "ReLightHost",
-  "version": "3.2.1",
+  "version": "3.2.2",
   "identifier": "ReLightHost",
   "build": {
     "frontendDist": "../dist",
@@ -11,6 +11,7 @@
   "app": {
     "windows": [
       {
+        "create": false,
         "title": "ReLightHost",
         "width": 1430,
         "height": 880,

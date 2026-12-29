@@ -222,7 +222,7 @@ mod live {
             sub_index: 0,
         };
         let manager = PluginInstanceManager::new();
-        let loaded = manager.load_plugins_parallel_results(vec![(info, true)], RATE, BLOCK, false);
+        let loaded = manager.load_plugins_parallel_results(vec![(info, true)], RATE, BLOCK);
         let id = loaded.into_iter().next().unwrap().expect("loads isolated");
         let inst = manager.get_instance(&id).unwrap();
         let ctl = inst.sandbox_control().expect("hosted in a child").clone();

@@ -1,11 +1,127 @@
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use parking_lot::{Condvar, Mutex};
 use tauri::Manager;
 
 use crate::timing::{VST3_STATE_REPLAY_DELAY, VST3_STARTUP_DELAY_MS, VOICEMEETER_STARTUP_DELAY_MS, VST3_POST_START_SETTLE_MS};
 
+type StartupResult = Result<crate::SessionRestoreResult, String>;
+
+/// This run's restore result, set once its audio is up (see `run_startup`).
+static STARTUP: (Mutex<Option<StartupResult>>, Condvar) = (Mutex::new(None), Condvar::new());
+
+/// (total, loaded so far) of the startup restore, for a page that loads
+/// after the `restore_total` / `restore_progress` events went out.
+pub(crate) static RESTORE_COUNTS: (AtomicUsize, AtomicUsize) = (AtomicUsize::new(0), AtomicUsize::new(0));
+
+/// Instances restored bypassed because they were active when the previous
+/// run ended uncleanly (safe mode), until they are re-enabled or removed.
+static SAFE_BYPASSED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Restores the session and starts audio, once the event loop runs
+/// (`RunEvent::Ready`). Driven from here, not by the page: the app can start
+/// in the tray without a webview, and audio neither waits for nor depends
+/// on WebView2.
+pub(crate) fn run_startup(app: &tauri::AppHandle<tauri::Wry>) {
+    let app = app.clone();
+    let state = app.state::<crate::AppState>().inner().clone();
+    let spawned = std::thread::Builder::new().name("startup".into()).spawn(move || {
+        let prefix = crate::core::threading::thread_prefix("startup");
+        // ASIO COM rule: a stream is opened on the plugin host thread only.
+        let start_monitoring = || {
+            let state = state.clone();
+            crate::core::host_thread::run_blocking(move || crate::commands::audio::toggle_monitoring_on_host(&state, true))
+        };
+        let restored: StartupResult = {
+            let (state, app) = (state.clone(), app.clone());
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                crate::core::host_thread::run_blocking(move || restore_session_impl(&state, &app))
+            }))
+            .unwrap_or_else(|_| Err("Session restore panicked".into()))
+        };
+        match &restored {
+            Ok(r) if r.needs_deferred_start => {
+                // The rest of the safe-start window (Voicemeeter / VST3 warm-up).
+                std::thread::sleep(Duration::from_millis(r.deferred_start_ms));
+                if let Err(e) = start_monitoring() {
+                    log::warn!("{prefix} Deferred monitoring start failed: {e}");
+                }
+            }
+            // Nothing saved yet: try the configured device, if there is one.
+            Ok(r) if !r.audio_restored && r.plugins_restored == 0 => {
+                let _ = start_monitoring();
+            }
+            Ok(_) => {}
+            Err(e) => log::error!("{prefix} Session restore failed: {e}"),
+        }
+        // The saved session's start failed (a driver not up yet at login —
+        // Voicemeeter, ASIO): keep retrying until the device opens.
+        if restored.as_ref().is_ok_and(|r| r.audio_restored) {
+            state.audio_manager.await_device();
+        }
+        *STARTUP.0.lock() = Some(restored);
+        STARTUP.1.notify_all();
+
+        // Started in the tray with plugins held bypassed by safe mode: open
+        // the window, or nobody sees the warning and the mic runs without them.
+        if safe_bypassed_count(&state) > 0 && app.get_webview_window("main").is_none() {
+            crate::bootstrap::window::show_main_window(&app, None);
+        }
+    });
+    if let Err(e) = spawned {
+        log::error!("Failed to spawn the startup thread: {e}");
+        *STARTUP.0.lock() = Some(Err(e.to_string()));
+        STARTUP.1.notify_all();
+    }
+}
+
+/// Blocks until startup has restored the session and started audio.
+/// `already_restored`: that was over before this call — a window opened
+/// later from the tray, not one that watched the app start.
+pub(crate) fn wait_for_startup() -> StartupResult {
+    let mut slot = STARTUP.0.lock();
+    let already_restored = slot.is_some();
+    while slot.is_none() {
+        STARTUP.1.wait(&mut slot);
+    }
+    slot.clone().expect("checked above").map(|r| crate::SessionRestoreResult { already_restored, ..r })
+}
+
+/// How many plugins safe mode still holds bypassed.
+pub(crate) fn safe_bypassed_count(state: &crate::AppState) -> usize {
+    let mut ids = SAFE_BYPASSED.lock();
+    ids.retain(|id| state.plugin_manager.get_instance(id).is_some_and(|instance| instance.is_bypassed()));
+    ids.len()
+}
+
+/// Keeps the tray's safe-mode notice in step with the chain. Called on every
+/// chain change; a no-op unless safe mode bypassed something this run.
+pub(crate) fn sync_safe_mode_tray(app: &tauri::AppHandle<tauri::Wry>) {
+    if SAFE_BYPASSED.lock().is_empty() {
+        return;
+    }
+    let count = safe_bypassed_count(app.state::<crate::AppState>().inner());
+    let app = app.clone();
+    crate::app_events::run_on_main_thread(move || crate::bootstrap::tray::sync_safe_mode_tray_state(&app, count));
+}
+
+/// Un-bypasses what safe mode bypassed (tray menu, the startup warning's
+/// button). On the plugin host thread, like every un-bypass.
+pub(crate) fn reenable_safe_bypassed(state: &crate::AppState) {
+    let ids = SAFE_BYPASSED.lock().clone();
+    for id in &ids {
+        if let Some(instance) = state.plugin_manager.get_instance(id) {
+            instance.set_bypassed(false);
+        }
+    }
+    log::info!("Re-enabled {} plugin(s) bypassed by safe mode", ids.len());
+    // Also clears the tray notice (see `sync_safe_mode_tray`).
+    crate::app_events::emit_plugin_chain_changed("bypass", None);
+}
+
+/// Runs once per process, from `run_startup`.
 pub(crate) fn restore_session_impl(
     state: &crate::AppState,
     app: &tauri::AppHandle<tauri::Wry>,
@@ -13,24 +129,6 @@ pub(crate) fn restore_session_impl(
     use crate::plugins::PluginInfo;
     let restore_t0 = Instant::now();
 
-    // Guard: React StrictMode calls effects twice in development.
-    // The compare_exchange ensures only the first call does real work;
-    // the second is a fast no-op that returns the same shape of result.
-    if state.startup.session_restored.compare_exchange(
-        false, true, Ordering::SeqCst, Ordering::SeqCst
-    ).is_err() {
-        log::info!(
-            "{} restore_session: already restored, skipping duplicate call",
-            crate::core::threading::thread_prefix("restore/guard")
-        );
-        let plugins_restored = state.plugin_manager.get_instances().len();
-        return Ok(crate::SessionRestoreResult {
-            audio_restored: state.audio_manager.get_status().is_monitoring,
-            plugins_restored,
-            needs_deferred_start: false,
-            deferred_start_ms: 0,
-        });
-    }
     log::info!("{} Session restore started", crate::core::threading::thread_prefix("restore/main"));
     // Cleared once the chain is complete — at the end of this function, or
     // by the vst3-replay thread (which takes the guard) when state replay
@@ -74,7 +172,6 @@ pub(crate) fn restore_session_impl(
     }
 
     // buffer handed to Voicemeeter Insert already has the full chain active.
-    // Guard: do not reload if the chain already has items (StrictMode double-invoke).
     let chain_empty = state.plugin_manager.get_instances().is_empty();
     if chain_empty {
         if let Ok(preset) = state.preset_manager.restore_auto_save() {
@@ -151,17 +248,18 @@ pub(crate) fn restore_session_impl(
             // show progress for. `restore_progress` events (emitted per
             // plugin inside load_plugins_parallel_results) carry the running
             // count; this carries the denominator.
+            RESTORE_COUNTS.0.store(infos.len(), Ordering::Relaxed);
             crate::app_events::emit_plugin_chain_changed("restore_total", Some(&infos.len().to_string()));
 
             // Safe mode: plugins active when the previous run crashed come
             // back bypassed (saved state kept) so the app can start; the
-            // startup warning tells the user, and un-bypassing re-enables.
+            // startup warning and the tray tell the user, and un-bypassing
+            // re-enables.
             let crashed_last_run = crate::core::crash_marker::startup_warning();
 
-            let parallel_vst3 = state.config_manager.get_parallel_vst3_loading();
             let results = state
                 .plugin_manager
-                .load_plugins_parallel_results(infos, sample_rate, buffer_size as usize, parallel_vst3);
+                .load_plugins_parallel_results(infos, sample_rate, buffer_size as usize);
 
             log::info!(
                 "{} Session restore load phase completed in {} ms",
@@ -181,6 +279,9 @@ pub(crate) fn restore_session_impl(
                 plugins_restored += 1;
                 if let Some(instance) = state.plugin_manager.get_instance(&instance_id) {
                     let safe_mode = crashed_last_run.contains(&info.path);
+                    if safe_mode && !saved.bypassed {
+                        SAFE_BYPASSED.lock().push(instance_id.clone());
+                    }
                     if safe_mode {
                         log::warn!("{} '{}' was active when the last run crashed — restored bypassed", crate::core::threading::thread_prefix("restore/load"), info.name);
                     }
@@ -195,6 +296,7 @@ pub(crate) fn restore_session_impl(
                 }
             }
 
+            sync_safe_mode_tray(app);
             if plugins_restored > 0 {
                 log::info!("{} ✅ Plugin chain restored: {} plugins", crate::core::threading::thread_prefix("restore/load"), plugins_restored);
             }
@@ -271,7 +373,7 @@ pub(crate) fn restore_session_impl(
                 log::warn!("{} Failed to auto-start monitoring on session restore: {e}", crate::core::threading::thread_prefix("restore/main"));
             }
         } else {
-            log::info!("{} Automatic monitoring deferred; frontend can call toggleMonitoring(true) immediately and backend will gate start", crate::core::threading::thread_prefix("restore/main"));
+            log::info!("{} Automatic monitoring deferred until the safe-start window is over", crate::core::threading::thread_prefix("restore/main"));
         }
     }
 
@@ -304,7 +406,7 @@ pub(crate) fn restore_session_impl(
         (true, Some(deadline)) => deadline.saturating_duration_since(Instant::now()).as_millis() as u64,
         _ => 0,
     };
-    Ok(crate::SessionRestoreResult { audio_restored, plugins_restored, needs_deferred_start, deferred_start_ms })
+    Ok(crate::SessionRestoreResult { already_restored: false, audio_restored, plugins_restored, needs_deferred_start, deferred_start_ms })
 }
 
 /// The plugins a preset can load (entries without a path/format are
@@ -361,7 +463,6 @@ pub(crate) fn load_preset_into_chain(
     preset: &crate::domain::preset::Preset,
     sample_rate: f64,
     block_size: usize,
-    parallel_vst3: bool,
 ) -> usize {
     // Each plugin load requests an autosave (restore_progress); without this
     // one could snapshot the cleared, half-loaded chain over autosave.json.
@@ -370,7 +471,7 @@ pub(crate) fn load_preset_into_chain(
     let plan = preset_load_plan(preset);
     let infos = plan.iter().map(|(info, saved)| (info.clone(), saved.isolated)).collect();
     plugin_manager.clear();
-    let results = plugin_manager.load_plugins_parallel_results(infos, sample_rate, block_size, parallel_vst3);
+    let results = plugin_manager.load_plugins_parallel_results(infos, sample_rate, block_size);
     let mut loaded = 0;
     for ((info, saved), res) in plan.iter().zip(results) {
         match res.ok().and_then(|id| plugin_manager.get_instance(&id)) {
@@ -455,7 +556,7 @@ mod tests {
         target.load_plugin(compressor(), 48_000.0, 512).unwrap();
         target.load_plugin(compressor(), 48_000.0, 512).unwrap();
 
-        assert_eq!(load_preset_into_chain(&target, &preset, 48_000.0, 512, false), 1);
+        assert_eq!(load_preset_into_chain(&target, &preset, 48_000.0, 512), 1);
         let chain = target.get_instances();
         assert_eq!(chain.len(), 1);
         assert!(chain[0].bypassed);
@@ -476,7 +577,7 @@ mod tests {
             }]
         }"#).unwrap();
         let target = Arc::new(PluginInstanceManager::new());
-        assert_eq!(load_preset_into_chain(&target, &preset, 48_000.0, 512, false), 1);
+        assert_eq!(load_preset_into_chain(&target, &preset, 48_000.0, 512), 1);
         let chain = target.get_instances();
         let val = |id| chain[0].parameters.iter().find(|p| p.id == id).unwrap().value;
         assert_eq!((val(0), val(1)), (-24.0, 6.0));
@@ -502,7 +603,7 @@ mod tests {
             }]
         }"#).unwrap();
         let target = Arc::new(PluginInstanceManager::new());
-        assert_eq!(load_preset_into_chain(&target, &preset, 48_000.0, 512, false), 1);
+        assert_eq!(load_preset_into_chain(&target, &preset, 48_000.0, 512), 1);
         let chain = target.get_instances();
         let val = |id| chain[0].parameters.iter().find(|p| p.id == id).unwrap().value;
         assert_eq!((val(0), val(1)), (30.0, 0.02));
@@ -525,7 +626,7 @@ mod tests {
         let target = Arc::new(PluginInstanceManager::new());
         let mut cur = preset;
         for _ in 0..2 {
-            assert_eq!(load_preset_into_chain(&target, &cur, 48_000.0, 512, false), 1);
+            assert_eq!(load_preset_into_chain(&target, &cur, 48_000.0, 512), 1);
             let inst = target.get_instances_arc();
             match inst[0].get_crash_status() {
                 crate::plugins::core::crash_protection::PluginStatus::Error(m) => {
@@ -553,7 +654,7 @@ mod tests {
             }]
         }"#).unwrap();
         let target = Arc::new(PluginInstanceManager::new());
-        load_preset_into_chain(&target, &preset, 48_000.0, 512, false);
+        load_preset_into_chain(&target, &preset, 48_000.0, 512);
         let again = crate::core::snapshot::build_chain_preset_from_manager(&target, "old");
         assert_eq!(again.plugin_chain[0].plugin_version.as_deref(), Some("1"));
     }

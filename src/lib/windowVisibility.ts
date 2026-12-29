@@ -40,6 +40,18 @@ export function subscribeWindowVisibility(listener: VisibilityListener): () => v
   };
 }
 
+/** Resolves once the window is on screen (at once if it already is). */
+export async function whenWindowVisible(): Promise<void> {
+  if (await getCurrentWindow().isVisible().catch(() => true)) return;
+  await new Promise<void>((resolve) => {
+    const unsubscribe = subscribeWindowVisibility((visible) => {
+      if (!visible) return;
+      unsubscribe();
+      resolve();
+    });
+  });
+}
+
 export function useWindowVisibility(): boolean {
   const [visible, setVisible] = useState(isWindowVisible);
 

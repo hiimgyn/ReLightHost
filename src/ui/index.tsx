@@ -4,6 +4,7 @@ import { getThemeTokens } from '../theme';
 import { AlertTriangle, CheckCircle2, Info, Sparkles, Trash2, X } from '../icons';
 import { getTranslation } from '../i18n';
 import { useLocaleStore } from '../stores/localeStore';
+import { useThemeStore } from '../stores/themeStore';
 
 /** Default labels of the kit's own buttons, in the app's current language. */
 const tr = (key: string) => getTranslation(useLocaleStore.getState().locale, key);
@@ -114,7 +115,9 @@ function Floating({ anchor, onClose, className = '', placement = 'bottom', match
 
 function ConfigProvider({ children }: any) {
   const isDark = document.documentElement.classList.contains('dark');
-  const value = useMemo(() => ({ token: getThemeTokens(isDark) as GlobalToken }), [isDark]);
+  const background = useThemeStore((s) => s.backgrounds[isDark ? 'dark' : 'light']);
+  const accent = useThemeStore((s) => s.accent);
+  const value = useMemo(() => ({ token: getThemeTokens(isDark, background, accent) as GlobalToken }), [isDark, background, accent]);
   const [version, setVersion] = useState(0);
   useEffect(() => {
     const observer = new MutationObserver(() => setVersion((v) => v + 1));

@@ -141,7 +141,7 @@ mod tests {
     /// `mark_active` only from the `Ok(proc) =>` arm, i.e. only *after*
     /// `Vst3Processor::load()` had already returned successfully — which a
     /// native crash *inside* that call (createInstance/initialize(), exactly
-    /// the calls `parallel_vst3` runs concurrently) never reaches. This test
+    /// the calls that load a plugin) never reaches. This test
     /// can't simulate a real native crash, but it pins the underlying
     /// detection logic `take_unclean_exit_plugins()` relies on: an entry
     /// left in `active` (mark_active called, mark_inactive never called —

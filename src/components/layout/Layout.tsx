@@ -98,7 +98,8 @@ function AppShell({ children, isDark }: { children: ReactNode; isDark: boolean }
 }
 
 export default function Layout({ children }: LayoutProps) {
-  const { theme } = useThemeStore();
+  const { theme, backgrounds, accent } = useThemeStore();
+  const background = backgrounds[theme];
 
   // Keep the dark CSS class in sync with the persisted theme value.
   useEffect(() => {
@@ -108,9 +109,9 @@ export default function Layout({ children }: LayoutProps) {
       document.documentElement.classList.remove('dark');
     }
     // Apply shared palette tokens to the document root.
-    const tokens = getThemeTokens(theme === 'dark');
-    applyThemeCssVars(tokens, theme === 'dark');
-  }, [theme]);
+    const tokens = getThemeTokens(theme === 'dark', background, accent);
+    applyThemeCssVars(tokens, theme === 'dark', background, accent);
+  }, [theme, background, accent]);
 
   const isDark = theme === 'dark';
   return (

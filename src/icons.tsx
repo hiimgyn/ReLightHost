@@ -33,6 +33,7 @@ import {
   MagnifyingGlass,
   Microphone,
   Moon,
+  Palette as PhosphorPalette,
   PencilSimple,
   Plus,
   Power,
@@ -95,6 +96,7 @@ export const Sparkles = branded(Sparkle);
 export const Trash2 = branded(Trash);
 export const Tag = branded(TagSimple);
 export const Download = branded(PhosphorDownload);
+export const Palette = branded(PhosphorPalette);
 export const Faders = branded(PhosphorFaders);
 export const Volume2 = branded(SpeakerHigh);
 export const VolumeX = branded(SpeakerSlash);

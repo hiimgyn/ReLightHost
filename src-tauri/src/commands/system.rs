@@ -10,6 +10,7 @@ pub(crate) fn shutdown_for_exit(app: &tauri::AppHandle) {
     if DONE.swap(true, std::sync::atomic::Ordering::AcqRel) {
         return;
     }
+    crate::bootstrap::window::save_placement(app);
     let state = app.state::<AppState>().inner().clone();
     crate::core::host_thread::run_blocking(move || shutdown_on_host(&state));
 }
@@ -142,12 +143,6 @@ pub async fn install_update(app: tauri::AppHandle) -> Result<(), String> {
         app.restart();
     }
     Ok(())
-}
-
-#[tauri::command]
-pub fn quit_app(app: tauri::AppHandle) {
-    shutdown_for_exit(&app);
-    app.exit(0);
 }
 
 #[cfg(test)]

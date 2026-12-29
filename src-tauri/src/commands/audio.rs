@@ -229,7 +229,7 @@ pub async fn toggle_monitoring(state: tauri::State<'_, AppState>, enabled: bool)
     crate::core::host_thread::run(move || toggle_monitoring_on_host(&state, enabled)).await
 }
 
-fn toggle_monitoring_on_host(state: &AppState, enabled: bool) -> Result<(), String> {
+pub(crate) fn toggle_monitoring_on_host(state: &AppState, enabled: bool) -> Result<(), String> {
     ensure_housekeeping(state);
     state
         .audio_manager

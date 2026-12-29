@@ -111,8 +111,10 @@ export default function Header() {
     restoreTargetCount: s.restoreTargetCount,
     restoreProgressCount: s.restoreProgressCount,
   })));
-  const [showAudioSettings, setShowAudioSettings] = useState(false);
-  const [showAppSettings, setShowAppSettings] = useState(false);
+  // The tray's settings items recreate the window with the dialog to open in
+  // the hash; when the page is already up they send an event (below).
+  const [showAudioSettings, setShowAudioSettings] = useState(() => window.location.hash === '#audio-settings');
+  const [showAppSettings, setShowAppSettings] = useState(() => window.location.hash === '#app-settings');
   const [appVersion, setAppVersion] = useState("");
   const [isReloadingDevice, setIsReloadingDevice] = useState(false);
   const [isTogglingEngine, setIsTogglingEngine] = useState(false);

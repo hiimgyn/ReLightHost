@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect } from 'react';
 import { Modal, Switch, Space, Typography, Button, Select, Tabs, theme, message } from '../../ui';
 import { 
   Settings2, 
@@ -8,6 +8,7 @@ import {
   ExternalLink,
   Sliders,
   Keyboard,
+  Palette,
 } from '../../icons';
 import { invoke } from '@tauri-apps/api/core';
 import { getVersion } from '@tauri-apps/api/app';
@@ -16,6 +17,7 @@ import { openExternalUrl } from '../../lib/tauri';
 import { useTranslation, LOCALES } from '../../i18n';
 import type { SupportedLocale } from '../../i18n';
 import ControlSettings from './ControlSettings';
+import ColorSettings from './ColorSettings';
 
 const { Text, Paragraph } = Typography;
 
@@ -23,7 +25,6 @@ const KEYS = {
   startup: 'appSettings.runOnStartup',
   showOnStartup: 'appSettings.showOnStartup',
   minimize: 'minimizeToTray',
-  parallelVst3Loading: 'appSettings.parallelVst3Loading',
   wasapiExclusive: 'appSettings.wasapiExclusive',
 } as const;
 
@@ -42,9 +43,6 @@ export default function AppSettings({ isOpen, onClose }: AppSettingsProps) {
   const [runOnStartup, setRunOnStartup] = useState(() => readCachedBool(KEYS.startup, false));
   const [showAppOnStartup, setShowAppOnStartup] = useState(() => readCachedBool(KEYS.showOnStartup, true));
   const [minimizeToTray, setMinimizeToTray] = useState(() => readCachedBool(KEYS.minimize, false));
-  const [trayBorder, setTrayBorder] = useState({ enabled: true, color: '#ffffff' });
-  const trayBorderSave = useRef<number | undefined>(undefined);
-  const [parallelVst3Loading, setParallelVst3LoadingState] = useState(() => readCachedBool(KEYS.parallelVst3Loading, false));
   const [wasapiExclusive, setWasapiExclusive] = useState(() => readCachedBool(KEYS.wasapiExclusive, false));
   const [appVersion, setAppVersion] = useState('');
   const [updateInfo, setUpdateInfo] = useState<{ available: boolean; version?: string; notes?: string } | null>(null);
@@ -66,26 +64,20 @@ export default function AppSettings({ isOpen, onClose }: AppSettingsProps) {
   }, [isOpen]);
 
   const loadSettings = async () => {
-    invoke<string | null>('get_tray_border_color')
-      .then((color) => setTrayBorder((prev) => ({ enabled: color !== null, color: color ?? prev.color })))
-      .catch((error) => console.error('Failed to load tray border color:', error));
     try {
-      const [startupEnabled, minimizeEnabled, showOnStartupEnabled, parallelVst3Enabled, wasapiExclusiveEnabled] = await Promise.all([
+      const [startupEnabled, minimizeEnabled, showOnStartupEnabled, wasapiExclusiveEnabled] = await Promise.all([
         invoke<boolean>('is_startup_enabled'),
         invoke<boolean>('get_minimize_to_tray'),
         invoke<boolean>('get_show_app_on_startup'),
-        invoke<boolean>('get_parallel_vst3_loading'),
         invoke<boolean>('get_wasapi_exclusive'),
       ]);
       setRunOnStartup(startupEnabled);
       setMinimizeToTray(minimizeEnabled);
       setShowAppOnStartup(showOnStartupEnabled);
-      setParallelVst3LoadingState(parallelVst3Enabled);
       setWasapiExclusive(wasapiExclusiveEnabled);
       localStorage.setItem(KEYS.startup, String(startupEnabled));
       localStorage.setItem(KEYS.minimize, String(minimizeEnabled));
       localStorage.setItem(KEYS.showOnStartup, String(showOnStartupEnabled));
-      localStorage.setItem(KEYS.parallelVst3Loading, String(parallelVst3Enabled));
       localStorage.setItem(KEYS.wasapiExclusive, String(wasapiExclusiveEnabled));
     } catch (error) {
       console.error('Failed to load settings:', error);
@@ -124,27 +116,10 @@ export default function AppSettings({ isOpen, onClose }: AppSettingsProps) {
     'enabled',
   );
 
-  // The color picker fires on every drag step; save only once it settles.
-  const handleTrayBorderChange = (next: { enabled: boolean; color: string }) => {
-    setTrayBorder(next);
-    window.clearTimeout(trayBorderSave.current);
-    trayBorderSave.current = window.setTimeout(() => {
-      invoke('set_tray_border_color', { color: next.enabled ? next.color : null })
-        .catch((error) => console.error('Failed to save tray border color:', error));
-    }, 150);
-  };
-
   const handleShowAppOnStartupToggle = makeToggleHandler(
     setShowAppOnStartup as React.Dispatch<React.SetStateAction<boolean>>,
     'set_show_app_on_startup',
     KEYS.showOnStartup,
-    'enabled',
-  );
-
-  const handleParallelVst3LoadingToggle = makeToggleHandler(
-    setParallelVst3LoadingState as React.Dispatch<React.SetStateAction<boolean>>,
-    'set_parallel_vst3_loading',
-    KEYS.parallelVst3Loading,
     'enabled',
   );
 
@@ -245,49 +220,6 @@ export default function AppSettings({ isOpen, onClose }: AppSettingsProps) {
           </Paragraph>
         </div>
         <Switch checked={minimizeToTray} onChange={handleMinimizeToggle} />
-      </div>
-
-      {/* Tray icon border */}
-      <div className="rh-settings-row" style={settingRowStyle}>
-        <div style={{ flex: 1, paddingRight: 16 }}>
-          <Text strong style={{ fontSize: 13 }}>{t('appSettings.trayBorder')}</Text>
-          <Paragraph type="secondary" style={{ marginBottom: 0, fontSize: 11.5 }}>
-            {t('appSettings.trayBorderDesc')}
-          </Paragraph>
-        </div>
-        <Space size={10}>
-          <input
-            type="color"
-            aria-label={t('appSettings.trayBorder')}
-            value={trayBorder.color}
-            disabled={!trayBorder.enabled}
-            onChange={(e) => handleTrayBorderChange({ enabled: true, color: e.target.value })}
-            style={{
-              width: 34,
-              height: 24,
-              padding: 0,
-              border: 0,
-              background: 'transparent',
-              cursor: trayBorder.enabled ? 'pointer' : 'default',
-              opacity: trayBorder.enabled ? 1 : 0.4,
-            }}
-          />
-          <Switch
-            checked={trayBorder.enabled}
-            onChange={(enabled: boolean) => handleTrayBorderChange({ ...trayBorder, enabled })}
-          />
-        </Space>
-      </div>
-
-      {/* Parallel VST3 Loading (experimental) */}
-      <div className="rh-settings-row" style={settingRowStyle}>
-        <div style={{ flex: 1, paddingRight: 16 }}>
-          <Text strong style={{ fontSize: 13 }}>{t('appSettings.parallelVst3Loading')}</Text>
-          <Paragraph type="secondary" style={{ marginBottom: 0, fontSize: 11.5 }}>
-            {t('appSettings.parallelVst3LoadingDesc')}
-          </Paragraph>
-        </div>
-        <Switch checked={parallelVst3Loading} onChange={handleParallelVst3LoadingToggle} />
       </div>
 
       {/* WASAPI exclusive mode */}
@@ -431,6 +363,16 @@ export default function AppSettings({ isOpen, onClose }: AppSettingsProps) {
         </Space>
       ),
       children: generalTab,
+    },
+    {
+      key: 'colors',
+      label: (
+        <Space size={6}>
+          <Palette size={14} style={{ color: token.colorAccentAmber }} />
+          <span>{t('appSettings.colors')}</span>
+        </Space>
+      ),
+      children: <ColorSettings rowStyle={settingRowStyle} />,
     },
     {
       key: 'control',

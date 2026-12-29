@@ -1,6 +1,6 @@
 [package]
 name = "ReLightHost"
-version = "3.2.1"
+version = "3.2.2"
 description = "VST/VST3/CLAP Host"
 authors = ["HiimGyn"]
 license = "GPL-3.0-or-later"

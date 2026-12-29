@@ -1,13 +1,11 @@
 import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { message, notification, Button } from './ui';
-import { getCurrentWindow } from '@tauri-apps/api/window';
 import { useAudioStore } from './stores/audioStore';
 import { usePluginStore } from './stores/pluginStore';
 import LoadingScreen from './components/layout/LoadingScreen';
 import ErrorBoundary from './components/layout/ErrorBoundary';
-import { getMinimizeToTray } from './lib/tauri';
-import { initWindowVisibilitySync, setWindowVisible } from './lib/windowVisibility';
+import { initWindowVisibilitySync, whenWindowVisible } from './lib/windowVisibility';
 import { useTranslation } from './i18n';
 
 const Layout = lazy(() => import('./components/layout'));
@@ -34,35 +32,53 @@ function InstallUpdateButton() {
   );
 }
 
-// Once per page load: StrictMode's dev double-mount must not issue a second
-// restore_session (the backend guards per process, but the second call would
-// still re-run the whole frontend restore flow — toasts, monitoring start).
+// Once per page load: StrictMode's dev double-mount must not run the
+// frontend restore flow (toasts, store sync) a second time.
 let restoreSessionStarted = false;
+
+// Startup notices wait until someone can see them (the app may start hidden)
+// and are shown once per run, not each time the window is reopened from the
+// tray. One claim per page load, shared by all of them.
+let noticesClaim: Promise<boolean> | null = null;
+function claimStartupNotices(): Promise<boolean> {
+  noticesClaim ??= whenWindowVisible().then(() => invoke<boolean>('claim_startup_notices'));
+  return noticesClaim;
+}
 
 function App() {
   const [showFirstTimeAudio, setShowFirstTimeAudio] = useState(false);
   const [isBooting, setIsBooting] = useState(true);
   const bootStartRef = useRef(Date.now());
-  const asioRetryRef = useRef(false);
   const updateCheckRef = useRef(false);
-  const { syncFromBackend, fetchStatus, fetchDevices, toggleMonitoring } = useAudioStore();
+  const { syncFromBackend, fetchStatus, fetchDevices } = useAudioStore();
   const [messageApi, contextHolder] = message.useMessage();
   const { t } = useTranslation();
   const [notificationApi, notificationContextHolder] = notification.useNotification();
 
   // ── Session restore on mount ──────────────────────────────────────────────
+  // The backend restores the session and starts audio on its own (it may have
+  // been running in the tray for hours); the page waits for that and syncs.
   useEffect(() => {
-    let asioRetryIds: ReturnType<typeof setTimeout>[] = [];
     const restoreSession = async () => {
+      // False when startup was already over: the window was reopened from
+      // the tray, so there is nothing to wait for or announce.
+      let watchedStartup = true;
       try {
         usePluginStore.getState().setRestoreTargetCount(null);
         usePluginStore.getState().setRestoring(true);
+        // The restore began before this page existed: catch up on the
+        // progress events it missed.
+        void invoke<[number, number]>('get_restore_progress').then(([total, done]) => {
+          if (total > 0 && usePluginStore.getState().isRestoring) {
+            usePluginStore.setState({ restoreTargetCount: total, restoreProgressCount: done });
+          }
+        });
         const result = await invoke<{
+          already_restored: boolean;
           audio_restored: boolean;
           plugins_restored: number;
-          needs_deferred_start: boolean;
-          deferred_start_ms: number;
         }>('restore_session');
+        watchedStartup = !result.already_restored;
         usePluginStore.getState().setRestoring(false);
 
         usePluginStore
@@ -81,37 +97,15 @@ function App() {
         // immediately when the user opens the modal.
         fetchDevices();
 
-        if (result.audio_restored || result.plugins_restored > 0) {
-          // Session found — suppress the first-time setup modal.
-
-          if (result.needs_deferred_start) {
-            // Wait out the rest of the backend's safe-start window
-            // (Voicemeeter / VST3 warm-up) before opening the stream.
-            await new Promise((r) => setTimeout(r, result.deferred_start_ms));
-            try {
-              await toggleMonitoring(true);
-              await fetchStatus();
-            } catch (e) {
-              console.error('Deferred backend start failed:', e);
-            }
-          } else if (result.audio_restored) {
-            await fetchStatus();
-          }
-
+        void claimStartupNotices().then((claimed) => {
+          if (!claimed) return;
           if (result.plugins_restored > 0) {
-              messageApi.success(t('app.sessionRestored', { count: result.plugins_restored }), 4);
+            messageApi.success(t('app.sessionRestored', { count: result.plugins_restored }), 4);
+          } else if (!result.audio_restored) {
+            // Nothing saved yet: truly the first time — show the setup modal.
+            setTimeout(() => setShowFirstTimeAudio(true), 600);
           }
-        } else {
-          // No session.json — try to start the stream with whatever device is
-          // currently configured (covers the case where the user configured audio
-          // previously but the session file was deleted).
-          // This runs AFTER restore_session has fully completed, so there is no
-          // race with the session restore path.
-          try { await toggleMonitoring(true); } catch { /* no device configured */ }
-
-          // Truly first time — show the setup modal.
-          setTimeout(() => setShowFirstTimeAudio(true), 600);
-        }
+        });
       } catch (error) {
         console.error('Failed to restore session:', error);
         usePluginStore.getState().setRestoring(false);
@@ -120,8 +114,9 @@ function App() {
         setTimeout(() => setShowFirstTimeAudio(true), 600);
       } finally {
         // Settings/autosave files that failed to parse were moved aside by
-        // the backend (some only during restore_session, hence here).
-        invoke<string[]>('get_unreadable_file_backups')
+        // the backend (some only during the session restore, hence here).
+        claimStartupNotices()
+          .then((claimed) => (claimed ? invoke<string[]>('get_unreadable_file_backups') : []))
           .then((files) => {
             if (files.length === 0) return;
             notificationApi.warning({
@@ -132,27 +127,8 @@ function App() {
             });
           })
           .catch((e) => console.warn('Unreadable-file check failed:', e));
-        if (!asioRetryRef.current) {
-          const retryDelays = [1200, 3200, 5200];
-          asioRetryRef.current = true;
-          asioRetryIds = retryDelays.map((delay) =>
-            setTimeout(async () => {
-              const state = useAudioStore.getState();
-              const isAsio = (state.selectedInputDevice ?? state.selectedDevice)?.startsWith('asio_');
-              if (!isAsio) return;
-              try {
-                if (!state.status.is_monitoring) {
-                  await state.toggleMonitoring(true);
-                  await state.fetchStatus();
-                }
-              } catch (e) {
-                console.warn('ASIO auto-start retry failed:', e);
-              }
-            }, delay)
-          );
-        }
         const elapsed = Date.now() - bootStartRef.current;
-        const minBootMs = 700;
+        const minBootMs = watchedStartup ? 700 : 0;
         const delay = Math.max(0, minBootMs - elapsed);
         setTimeout(() => setIsBooting(false), delay);
       }
@@ -162,7 +138,6 @@ function App() {
       restoreSessionStarted = true;
       restoreSession();
     }
-    return () => { asioRetryIds.forEach(clearTimeout); };
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -173,6 +148,7 @@ function App() {
 
     const checkForUpdate = async () => {
       try {
+        if (!(await claimStartupNotices())) return;
         const info = await invoke<{ available: boolean; version?: string; notes?: string }>(
           'check_for_update'
         );
@@ -199,11 +175,13 @@ function App() {
   // ── Warn if a VST3 plugin was active during an unclean exit ──────────────
   // A native crash never runs any of our own code, so this is the app's
   // only way to attribute "it disappeared last time" to a specific plugin —
-  // see crash_marker.rs on the Rust side. restore_session brings such a
-  // plugin back bypassed (safe mode); this tells the user why.
+  // see crash_marker.rs on the Rust side. The session restore brings such a
+  // plugin back bypassed (safe mode); this tells the user why and offers to
+  // re-enable it (the tray menu has the same action).
   useEffect(() => {
     const checkCrashWarning = async () => {
       try {
+        if (!(await claimStartupNotices())) return;
         const paths = await invoke<string[]>('get_startup_crash_warning');
         if (paths.length === 0) return;
         const names = paths.map((p) => p.split(/[\\/]/).pop() || p);
@@ -212,6 +190,19 @@ function App() {
           title: t('app.uncleanExitTitle'),
           description: t('app.uncleanExitDesc', { names: names.join(', ') }),
           duration: 0,
+          actions: (
+            <Button
+              type="primary"
+              size="small"
+              onClick={() => {
+                invoke('reenable_safe_bypassed')
+                  .then(() => notificationApi.destroy('unclean-exit-warning'))
+                  .catch((e) => console.error('Failed to re-enable plugins:', e));
+              }}
+            >
+              {t('app.reenablePlugins')}
+            </Button>
+          ),
         });
       } catch (error) {
         console.warn('Startup crash-warning check failed:', error);
@@ -225,46 +216,6 @@ function App() {
   // ── Window visibility synchronization ────────────────────────────────────
   useEffect(() => {
     return initWindowVisibilitySync();
-  }, []);
-
-  // ── Window resize / close listeners ──────────────────────────────────────
-  useEffect(() => {
-    const appWindow = getCurrentWindow();
-
-    const closePromise = appWindow.onCloseRequested(async (event) => {
-      event.preventDefault();
-
-      let minimizeToTray = false;
-      try {
-        minimizeToTray = await getMinimizeToTray();
-        localStorage.setItem('minimizeToTray', String(minimizeToTray));
-      } catch (error) {
-        console.warn('Failed to read minimize_to_tray during close:', error);
-        minimizeToTray = localStorage.getItem('minimizeToTray') === 'true';
-      }
-
-      try { console.log('onCloseRequested fired; minimizeToTray=', minimizeToTray); } catch {}
-
-      // Only intercept the close to hide to tray when the option is enabled.
-      if (minimizeToTray) {
-        setWindowVisible(false);
-        await appWindow.hide();
-        return;
-      }
-
-      // Otherwise close plugin GUIs first, then exit the app explicitly.
-      // This avoids shutdown getting stuck in plugin teardown during Drop.
-      try {
-        await invoke('close_plugins');
-      } catch (error) {
-        console.error('Failed to close plugins before exit:', error);
-      }
-      await invoke('quit_app');
-    });
-
-    return () => {
-      closePromise.then(fn => fn());
-    };
   }, []);
 
   return (

@@ -204,18 +204,7 @@ pub(crate) fn run_action(app: &AppHandle<Wry>, action: Action) {
                 crate::core::host_thread::post(move || toggle_chain_bypass(&state));
             }
             Action::ToggleWindow => {
-                if let Some(win) = app.get_webview_window("main") {
-                    let shown = win.is_visible().unwrap_or(false) && !win.is_minimized().unwrap_or(false);
-                    if shown {
-                        let _ = win.emit("rh:window-visibility", false);
-                        let _ = win.hide();
-                    } else {
-                        let _ = win.show();
-                        let _ = win.unminimize();
-                        let _ = win.set_focus();
-                        let _ = win.emit("rh:window-visibility", true);
-                    }
-                }
+                crate::bootstrap::window::toggle_main_window(&app);
             }
         }
     });

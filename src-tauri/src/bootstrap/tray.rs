@@ -1,5 +1,6 @@
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use tauri::image::Image;
+use super::window::show_main_window;
 use tauri::{include_image, Emitter, Manager};
 
 const TRAY_ID: &str = "main";
@@ -9,6 +10,42 @@ const TRAY_MENU_MUTE: &str = "Mute Audio";
 const TRAY_MENU_UNMUTE: &str = "Unmute Audio";
 const TRAY_MENU_LOOPBACK_ENABLE: &str = "Enable Monitor Output";
 const TRAY_MENU_LOOPBACK_DISABLE: &str = "Disable Monitor Output";
+
+/// Icon outline while safe mode holds plugins bypassed (amber), whatever the
+/// configured one.
+const SAFE_MODE_BORDER: [u8; 3] = [255, 176, 32];
+/// Plugins safe mode holds bypassed (see core::session).
+static SAFE_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+fn tooltip(muted: bool) -> String {
+    let base = if muted { TRAY_TOOLTIP_MUTED } else { TRAY_TOOLTIP_ACTIVE };
+    match SAFE_COUNT.load(Ordering::Relaxed) {
+        0 => base.to_string(),
+        count => format!("{base} — {count} plugin(s) bypassed after an unclean exit"),
+    }
+}
+
+/// Shows (count > 0) or clears the safe-mode notice: a menu item that
+/// re-enables the plugins, the tooltip, and an amber outline on the icon.
+pub(crate) fn sync_safe_mode_tray_state(app: &tauri::AppHandle<tauri::Wry>, count: usize) {
+    if SAFE_COUNT.swap(count, Ordering::Relaxed) == count {
+        return;
+    }
+    let tray_state = app.state::<crate::TrayState>();
+    // Fails when the item isn't in the menu, which is fine.
+    let _ = tray_state.menu.remove(&tray_state.safe_item);
+    if count > 0 {
+        let _ = tray_state.safe_item.set_text(format!("Re-enable {count} Bypassed Plugin(s)"));
+        if let Err(error) = tray_state.menu.insert(&tray_state.safe_item, 0) {
+            log::warn!("Failed to add the tray re-enable item: {error}");
+        }
+    }
+    let muted = app.state::<crate::AppState>().audio_manager.is_muted();
+    refresh_tray_icon(app, muted);
+    if let Some(tray) = app.tray_by_id(TRAY_ID) {
+        let _ = tray.set_tooltip(Some(tooltip(muted)));
+    }
+}
 
 /// `#rrggbb` → `[r, g, b]`.
 pub(crate) fn parse_hex_color(color: &str) -> Option<[u8; 3]> {
@@ -101,8 +138,12 @@ pub(crate) fn refresh_tray_icon(app: &tauri::AppHandle<tauri::Wry>, muted: bool)
     };
     let tray_state = app.state::<crate::TrayState>();
     let logo = if muted { &tray_state.audio_tray_icon_muted } else { &tray_state.audio_tray_icon };
-    let border = app.state::<crate::AppState>().config_manager.get_tray_border_color();
-    let icon = match border.as_deref().and_then(parse_hex_color) {
+    let border = if SAFE_COUNT.load(Ordering::Relaxed) > 0 {
+        Some(SAFE_MODE_BORDER)
+    } else {
+        app.state::<crate::AppState>().config_manager.get_tray_border_color().as_deref().and_then(parse_hex_color)
+    };
+    let icon = match border {
         Some(color) => with_border(logo, color, tray_icon_size()),
         None => logo.clone(),
     };
@@ -153,15 +194,9 @@ pub(crate) fn sync_audio_tray_state(
         log::warn!("Failed to update tray mute icon: {error}");
     }
 
-    let tooltip = if muted {
-        TRAY_TOOLTIP_MUTED
-    } else {
-        TRAY_TOOLTIP_ACTIVE
-    };
-
     refresh_tray_icon(app, muted);
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
-        if let Err(error) = tray.set_tooltip(Some(tooltip)) {
+        if let Err(error) = tray.set_tooltip(Some(tooltip(muted))) {
             log::warn!("Failed to update tray tooltip: {error}");
         }
     }
@@ -233,6 +268,10 @@ pub fn setup_tray(app: &mut tauri::App<tauri::Wry>) -> tauri::Result<()> {
         app, "app_settings", "Application Settings…", true,
         Some(include_image!("icons/tray/menu-app-settings.png")), None::<&str>,
     )?;
+    let safe_item = IconMenuItem::with_id(
+        app, "reenable_plugins", "Re-enable Bypassed Plugins", true,
+        Some(include_image!("icons/tray/menu-reload.png")), None::<&str>,
+    )?;
     let quit_item = IconMenuItem::with_id(
         app, "quit", "Exit", true,
         Some(include_image!("icons/tray/menu-exit.png")), None::<&str>,
@@ -269,12 +308,7 @@ pub fn setup_tray(app: &mut tauri::App<tauri::Wry>) -> tauri::Result<()> {
             |app: &tauri::AppHandle<tauri::Wry>, event: tauri::menu::MenuEvent| {
                 match event.id.as_ref() {
                     "show" => {
-                        if let Some(win) = app.get_webview_window("main") {
-                            let _ = win.show();
-                            let _ = win.unminimize();
-                            let _ = win.set_focus();
-                            let _ = win.emit("rh:window-visibility", true);
-                        }
+                        show_main_window(app, None);
                     }
                     "toggle_mute" => {
                         let state = app.state::<crate::AppState>();
@@ -310,23 +344,16 @@ pub fn setup_tray(app: &mut tauri::App<tauri::Wry>) -> tauri::Result<()> {
                             let _ = app.emit("tray-audio-reloaded", result.is_ok());
                         });
                     }
+                    "reenable_plugins" => {
+                        // Un-bypassing is a plugin host thread job.
+                        let state = app.state::<crate::AppState>().inner().clone();
+                        crate::core::host_thread::post(move || crate::core::session::reenable_safe_bypassed(&state));
+                    }
                     "audio_settings" => {
-                        if let Some(win) = app.get_webview_window("main") {
-                            let _ = win.show();
-                            let _ = win.unminimize();
-                            let _ = win.set_focus();
-                            let _ = win.emit("rh:window-visibility", true);
-                            let _ = win.emit("tray-open-audio-settings", ());
-                        }
+                        show_main_window(app, Some("audio-settings"));
                     }
                     "app_settings" => {
-                        if let Some(win) = app.get_webview_window("main") {
-                            let _ = win.show();
-                            let _ = win.unminimize();
-                            let _ = win.set_focus();
-                            let _ = win.emit("rh:window-visibility", true);
-                            let _ = win.emit("tray-open-app-settings", ());
-                        }
+                        show_main_window(app, Some("app-settings"));
                     }
                     "quit" => {
                         crate::commands::system::shutdown_for_exit(app);
@@ -349,12 +376,7 @@ pub fn setup_tray(app: &mut tauri::App<tauri::Wry>) -> tauri::Result<()> {
                 TrayIconEvent::DoubleClick { button: MouseButton::Left, .. } => {
                     PRESSED.store(false, Ordering::SeqCst);
                     CLICK_ID.fetch_add(1, Ordering::SeqCst);
-                    if let Some(window) = tray.app_handle().get_webview_window("main") {
-                        let _ = window.show();
-                        let _ = window.unminimize();
-                        let _ = window.set_focus();
-                        let _ = window.emit("rh:window-visibility", true);
-                    }
+                    show_main_window(tray.app_handle(), None);
                 }
                 _ => {}
             }
@@ -365,6 +387,8 @@ pub fn setup_tray(app: &mut tauri::App<tauri::Wry>) -> tauri::Result<()> {
     app.manage(crate::TrayState {
         mute_item,
         loopback_item,
+        safe_item,
+        menu,
         audio_tray_icon,
         audio_tray_icon_muted,
     });

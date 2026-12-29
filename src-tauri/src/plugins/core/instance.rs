@@ -770,10 +770,15 @@ impl PluginInstance {
                 }
             }
             PluginFormat::VST3 => on_host(|| {
-                if let Some(guard) = self.vst3_processor.try_lock_for(STATE_LOCK_TIMEOUT) {
-                    if let Some(ref proc) = *guard {
-                        proc.set_state(data);
+                match self.vst3_processor.try_lock_for(STATE_LOCK_TIMEOUT) {
+                    Some(guard) => {
+                        if let Some(ref proc) = *guard {
+                            proc.set_state(data);
+                        }
                     }
+                    // Not silently: the plugin keeps the state it has, and
+                    // the next save would store that over this one.
+                    None => log::warn!("'{}' was busy: its saved state was not applied", self.plugin_info.name),
                 }
             }),
             PluginFormat::VST => on_host(|| {
@@ -1317,21 +1322,10 @@ fn unpack_status(v: u64) -> AddonStatus {
     }
 }
 
-/// Splits job indices into (sequential, parallel) groups: flagged jobs go
-/// in `sequential` unless `parallel_vst3` is true, in which case every job
-/// goes in `parallel`. The loader always passes false (see
-/// `load_plugins_parallel_results`).
-fn split_load_groups(is_vst3: &[bool], parallel_vst3: bool) -> (Vec<usize>, Vec<usize>) {
-    let mut sequential = Vec::new();
-    let mut parallel = Vec::new();
-    for (idx, &vst3) in is_vst3.iter().enumerate() {
-        if vst3 && !parallel_vst3 {
-            sequential.push(idx);
-        } else {
-            parallel.push(idx);
-        }
-    }
-    (sequential, parallel)
+/// Splits job indices into (sequential, parallel) groups: flagged jobs (the
+/// ones created on the plugin host thread) go in `sequential`.
+fn split_load_groups(on_host: &[bool]) -> (Vec<usize>, Vec<usize>) {
+    (0..on_host.len()).partition(|&idx| on_host[idx])
 }
 
 /// Waits (bounded) until `arc` is referenced only by the caller, i.e. the
@@ -1388,9 +1382,7 @@ impl PluginInstanceManager {
     /// Load many plugins for preset/session restore. Preserves chain order.
     ///
     /// VST3, VST2 and CLAP plugins are created one at a time on the plugin
-    /// host thread; add-ons are created in parallel on Rayon. `parallel_vst3`
-    /// (`ConfigManager::get_parallel_vst3_loading`) is kept so the saved
-    /// setting survives, but no longer changes anything — see below.
+    /// host thread; add-ons are created in parallel on Rayon — see below.
     ///
     /// Return value aligns 1:1 with `infos`: `Ok(id)` on success, `Err` when
     /// that plugin failed to construct (same semantics as skipping a failed
@@ -1408,7 +1400,6 @@ impl PluginInstanceManager {
         infos: Vec<(PluginInfo, bool)>,
         sample_rate: f64,
         block_size: usize,
-        parallel_vst3: bool,
     ) -> Vec<Result<String, Error>> {
         let n = infos.len();
         if n == 0 {
@@ -1468,14 +1459,13 @@ impl PluginInstanceManager {
         // so the frontend can count it live instead of waiting.
         let needs_host: Vec<bool> = jobs.iter().map(|j| j.on_host).collect();
         // Every VST3/VST2/CLAP plugin is created here, on the plugin host
-        // thread, whatever `parallel_vst3` says: JUCE binds its message
+        // thread: JUCE binds its message
         // thread to the thread that creates the plugin (an editor/controller
         // driven from any other thread crashes: Xvox, Clear), and CLAP
         // init/activate are main-thread calls. Only add-ons go to Rayon —
         // a worker creating a plugin would wait on this (busy) thread in
         // `on_host` and deadlock. See the doc comment above.
-        let _ = parallel_vst3;
-        let (sequential_idx, parallel_idx) = split_load_groups(&needs_host, false);
+        let (sequential_idx, parallel_idx) = split_load_groups(&needs_host);
 
         for &idx in &sequential_idx {
             let j = &jobs[idx];
@@ -2411,33 +2401,9 @@ mod parallel_flag_tests {
     use super::split_load_groups;
 
     #[test]
-    fn flag_off_routes_all_vst3_to_sequential() {
-        let is_vst3 = vec![true, false, true, false];
-        let (seq, par) = split_load_groups(&is_vst3, false);
-        assert_eq!(seq, vec![0, 2]);
-        assert_eq!(par, vec![1, 3]);
-    }
-
-    #[test]
-    fn flag_on_routes_everything_to_parallel() {
-        let is_vst3 = vec![true, false, true, false];
-        let (seq, par) = split_load_groups(&is_vst3, true);
-        assert!(seq.is_empty());
-        assert_eq!(par, vec![0, 1, 2, 3]);
-    }
-
-    #[test]
-    fn empty_input_produces_empty_groups_either_way() {
-        let is_vst3: Vec<bool> = vec![];
-        assert_eq!(split_load_groups(&is_vst3, false), (vec![], vec![]));
-        assert_eq!(split_load_groups(&is_vst3, true), (vec![], vec![]));
-    }
-
-    #[test]
-    fn single_vst3_job_respects_the_flag() {
-        let is_vst3 = vec![true];
-        assert_eq!(split_load_groups(&is_vst3, false), (vec![0], vec![]));
-        assert_eq!(split_load_groups(&is_vst3, true), (vec![], vec![0]));
+    fn host_thread_jobs_load_one_by_one_and_the_rest_in_parallel() {
+        assert_eq!(split_load_groups(&[true, false, true, false]), (vec![0, 2], vec![1, 3]));
+        assert_eq!(split_load_groups(&[]), (vec![], vec![]));
     }
 
     #[test]

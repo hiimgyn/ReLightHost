@@ -33,10 +33,17 @@ pub fn emit_plugin_chain_changed(reason: &str, instance_id: Option<&str>) {
         instance_id: instance_id.map(|s| s.to_string()),
     };
 
+    if reason == "restore_progress" {
+        crate::core::session::RESTORE_COUNTS.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     if let Some(app) = APP_HANDLE.get() {
         if let Err(e) = app.emit("plugin-chain-changed", payload) {
             log::warn!("Failed to emit plugin-chain-changed event: {}", e);
         }
+        // Not in the unit-test binary: tray menus import comctl32 v6, which
+        // it (having no manifest) fails to load at startup.
+        #[cfg(not(test))]
+        crate::core::session::sync_safe_mode_tray(app);
     }
 
     crate::core::autosave::request_plugin_chain_autosave();

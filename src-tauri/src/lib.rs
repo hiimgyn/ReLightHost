@@ -13,11 +13,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use crate::domain::config::ConfigManager;
 use crate::domain::preset::PresetManager;
-use tauri::{Emitter, Manager};
+use tauri::Manager;
 use audio::AudioManager;
 use plugins::{PluginScanner, PluginInstanceManager};
 
-pub(crate) use core::{app_events, session, timing};
+pub(crate) use core::{app_events, timing};
 
 // Global audio manager
 #[derive(Clone)]
@@ -44,7 +44,6 @@ struct AutosaveState {
 /// State related to startup/session restore.
 #[derive(Clone)]
 struct StartupState {
-    session_restored: Arc<AtomicBool>,
     vst3_restore_ready: Arc<AtomicBool>,
 }
 
@@ -52,11 +51,13 @@ struct StartupState {
 pub(crate) struct TrayState {
     mute_item:             tauri::menu::IconMenuItem<tauri::Wry>,
     loopback_item:         tauri::menu::IconMenuItem<tauri::Wry>,
+    /// "Re-enable bypassed plugins": in `menu` only while safe mode holds some.
+    safe_item:             tauri::menu::IconMenuItem<tauri::Wry>,
+    menu:                  tauri::menu::Menu<tauri::Wry>,
     audio_tray_icon:       tauri::image::Image<'static>,
     audio_tray_icon_muted: tauri::image::Image<'static>,
 }
 
-pub(crate) use crate::session::restore_session_impl;
 
 // ── Session persistence helpers ─────────────────────────────────────────────
 
@@ -71,20 +72,20 @@ pub(crate) fn save_audio_session_to_disk(state: &AppState) {
     }
 }
 
-/// Summary returned to the frontend so it can show a restore notification.
-#[derive(serde::Serialize)]
+/// Summary of the startup restore; also returned to the frontend so it can
+/// show a restore notification.
+#[derive(Clone, serde::Serialize)]
 pub struct SessionRestoreResult {
+    /// Startup was already over when the page asked: it was reopened from
+    /// the tray (or reloaded) rather than watching the app start.
+    already_restored: bool,
     audio_restored: bool,
     plugins_restored: usize,
-    /// True when the output device is a Voicemeeter ASIO Insert driver.
-    /// Voicemeeter needs to finish its own startup before our ASIO stream
-    /// connects — the frontend schedules `toggle_monitoring(true)` after a
-    /// delay rather than doing it here; that command runs on the
-    /// COM-initialized plugin host thread (raw std::thread::spawn threads
-    /// crash on ASIO).
+    /// The stream must not be opened yet: a Voicemeeter ASIO Insert driver
+    /// needs to finish its own startup first, and VST3 plugins their
+    /// warm-up. `core::session::run_startup` opens it after the delay.
     needs_deferred_start: bool,
-    /// How long the frontend should still wait before that deferred
-    /// `toggle_monitoring(true)` (0 when the safe-start window has already
+    /// How long that wait still is (0 when the safe-start window already
     /// passed during plugin loading).
     deferred_start_ms: u64,
 }
@@ -148,7 +149,6 @@ pub fn run() {
             last_hash: Arc::new(AtomicU64::new(0)),
         },
         startup: StartupState {
-            session_restored: Arc::new(AtomicBool::new(false)),
             vst3_restore_ready: Arc::new(AtomicBool::new(true)),
         },
     };
@@ -171,13 +171,8 @@ pub fn run() {
 
     let res = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            // Second instance launched — focus the existing window instead
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.show();
-                let _ = window.unminimize();
-                let _ = window.set_focus();
-                let _ = window.emit("rh:window-visibility", true);
-            }
+            // Second instance launched — bring up the window instead
+            bootstrap::window::show_main_window(app, None);
         }))
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())
@@ -238,8 +233,6 @@ pub fn run() {
             commands::plugin::reset_plugin_crash_protection,
             commands::plugin::get_addon_meters,
             commands::plugin::get_plugin_scope,
-            commands::config::get_parallel_vst3_loading,
-            commands::config::set_parallel_vst3_loading,
             commands::config::get_wasapi_exclusive,
             commands::config::set_wasapi_exclusive,
             commands::config::get_follow_default_device,
@@ -256,8 +249,10 @@ pub fn run() {
             commands::plugin::import_vstpreset,
             commands::plugin::set_plugin_isolated,
             commands::system::open_external_url,
-            commands::system::quit_app,
             commands::session::restore_session,
+            commands::session::reenable_safe_bypassed,
+            commands::session::get_restore_progress,
+            commands::session::claim_startup_notices,
             commands::session::get_startup_crash_warning,
             commands::session::get_unreadable_file_backups,
             commands::session::list_presets,
@@ -279,10 +274,13 @@ pub fn run() {
             // WM_ENDSESSION by ending the loop, then process::exit) — the
             // tray/window/command quit paths have already run this, and
             // shutdown_for_exit only runs once.
-            app.run(|app, event| {
-                if let tauri::RunEvent::Exit = event {
-                    commands::system::shutdown_for_exit(app);
-                }
+            app.run(|app, event| match event {
+                // No code = the last window was destroyed (closed to the
+                // tray), not a request to quit: keep running without a UI.
+                tauri::RunEvent::ExitRequested { code: None, api, .. } => api.prevent_exit(),
+                tauri::RunEvent::Ready => core::session::run_startup(app),
+                tauri::RunEvent::Exit => commands::system::shutdown_for_exit(app),
+                _ => {}
             })
         });
 

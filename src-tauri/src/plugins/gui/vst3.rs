@@ -35,6 +35,7 @@ pub mod win {
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
     /// Moves the plugin's COM pointers into `host_thread::run_blocking`.
@@ -190,6 +191,10 @@ pub mod win {
             Some(ed) if res == kResultOk => {
                 ed.attached.set(true);
                 SetTimer(hwnd, REPORT_TIMER, REPORT_INTERVAL_MS, None);
+                // The frame was focused before the view had a window.
+                if GetFocus() == hwnd {
+                    focus_view(hwnd);
+                }
             }
             Some(_) => {
                 DestroyWindow(hwnd);
@@ -225,6 +230,16 @@ pub mod win {
         let mut r = ViewRect { left: 0, top: 0, right: 0, bottom: 0 };
         if view.getSize(&mut r) == kResultOk && r.right > r.left && r.bottom > r.top {
             resize_client(hwnd, r.right - r.left, r.bottom - r.top);
+        }
+    }
+
+    /// Windows gives keyboard focus to the frame when the window is
+    /// activated (opened, Alt+Tab, taskbar): pass it on to the plugin's own
+    /// window, or its text fields and shortcuts stay dead until a click.
+    unsafe fn focus_view(hwnd: HWND) {
+        let child = GetWindow(hwnd, GW_CHILD);
+        if !child.is_null() {
+            SetFocus(child);
         }
     }
 
@@ -334,6 +349,10 @@ pub mod win {
                     crate::app_events::emit_plugin_chain_changed("gui_close", None);
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_SETFOCUS => {
+                focus_view(hwnd);
+                0
             }
             WM_ERASEBKGND => 1, // the plugin paints the whole client area
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),

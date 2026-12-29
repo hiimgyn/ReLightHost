@@ -1057,6 +1057,20 @@ impl AudioManager {
         *self.last_reconnect.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
     }
 
+    /// The start a restored session asked for did not happen — typically a
+    /// driver that isn't up yet at login (Voicemeeter, ASIO). Reported like a
+    /// loss, so `housekeeping` keeps retrying every 3 s, and at once when
+    /// Windows reports an endpoint change, until the device opens. Stopping
+    /// by hand ends it. Nothing to wait for without a configured input.
+    pub fn await_device(&self) {
+        if self.status.read().is_monitoring || self.effective_config().input_device_id.is_none() {
+            return;
+        }
+        self.status.write().stream_error =
+            Some("The audio device is not ready yet. Monitoring starts by itself as soon as it is.".into());
+        *self.last_reconnect.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+    }
+
     /// Get current audio status. Only reads; `housekeeping` acts on losses.
     pub fn get_status(&self) -> AudioStatus {
         let mut status = self.status.read().clone();
@@ -1299,6 +1313,23 @@ mod tests {
         // Single ASIO device: no ring.
         assert_eq!(latency_ms(256, 0, 256, 48_000), 512.0 / 48.0);
         assert_eq!(latency_ms(0, 0, 0, 0), 0.0, "no division by zero");
+    }
+
+    #[test]
+    fn a_failed_startup_start_is_retried_only_with_an_input_to_wait_for() {
+        let am = AudioManager::new();
+        am.await_device();
+        assert!(am.get_status().stream_error.is_none(), "no input configured: nothing to wait for");
+
+        am.restore_config(AudioConfig { input_device_id: Some("asio_Not Running Yet".into()), ..am.get_config() });
+        am.await_device();
+        assert!(am.get_status().stream_error.is_some());
+        let asked = am.last_reconnect.lock().unwrap().expect("the retry gate starts now");
+        assert!(!should_try_reconnect(true, false, Some(asked), asked + std::time::Duration::from_secs(2)));
+        assert!(should_try_reconnect(true, false, Some(asked), asked + std::time::Duration::from_secs(3)));
+
+        am.toggle_monitoring(false).unwrap();
+        assert!(am.get_status().stream_error.is_none(), "a stop by hand ends the waiting");
     }
 
     #[test]

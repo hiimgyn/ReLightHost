@@ -1,18 +1,30 @@
 import { applySemanticCssVars, getSemanticColorMap } from './theme.semantic';
+import { accentVars, surfacesFor } from './lib/color';
 export type ThemeTokens = Record<string, any>;
 
-export function getThemeTokens(isDark: boolean): ThemeTokens {
+/** Page background of each theme (matches `body` in index.css, minus its glow). */
+export const DEFAULT_BACKGROUND = { light: '#f3eefb', dark: '#100d15' };
+
+/** Accent of each theme (`brand.primary` in theme.semantic.ts). */
+export const DEFAULT_ACCENT = { light: '#9275d2', dark: '#b99cff' };
+
+/**
+ * `background`: the user's own page color, if any; panels are derived from it.
+ * `accent`: the user's own accent, if any.
+ */
+export function getThemeTokens(isDark: boolean, background?: string, accent?: string): ThemeTokens {
   const semantic = getSemanticColorMap(isDark);
+  const custom = background ? surfacesFor(background, isDark) : null;
   return {
-    colorPrimary: semantic.brand.primary,
-    colorPrimarySoft: semantic.brand.primarySoft,
+    colorPrimary: accent ?? semantic.brand.primary,
+    colorPrimarySoft: accent ? accentVars(accent).soft : semantic.brand.primarySoft,
     colorInfo: semantic.brand.info,
-    colorLink: semantic.brand.primary,
+    colorLink: accent ?? semantic.brand.primary,
     borderRadius: 12,
     fontFamily: '"BD Lifeless Grotesk", "Segoe UI", system-ui, sans-serif',
-    colorBgLayout: isDark ? '#17131d' : '#ffffff',
-    colorBgContainer: isDark ? 'rgba(35, 28, 46, 0.78)' : 'rgba(255, 255, 255, 0.90)',
-    colorBgElevated: isDark ? '#2a2234' : '#f8f5fc',
+    colorBgLayout: custom?.base ?? (isDark ? '#17131d' : '#ffffff'),
+    colorBgContainer: custom?.container ?? (isDark ? 'rgba(35, 28, 46, 0.78)' : 'rgba(255, 255, 255, 0.90)'),
+    colorBgElevated: custom?.elevated ?? (isDark ? '#2a2234' : '#f8f5fc'),
     colorBgSpotlight: isDark ? '#eee7f8' : '#30283b',
     // Border — crisp and clean with high precision
     colorBorder: isDark ? 'rgba(207, 186, 255, 0.16)' : 'rgba(146, 119, 201, 0.20)',
@@ -42,7 +54,7 @@ export function getThemeTokens(isDark: boolean): ThemeTokens {
   };
 }
 
-export function applyThemeCssVars(tokens: ThemeTokens, isDark: boolean) {
+export function applyThemeCssVars(tokens: ThemeTokens, isDark: boolean, background?: string, accent?: string) {
   try {
     const root = document.documentElement;
     if (!root) return;
@@ -75,6 +87,38 @@ export function applyThemeCssVars(tokens: ThemeTokens, isDark: boolean) {
     // Status colors
     root.style.setProperty('--rh-success', tokens.colorSuccess ?? semantic.status.success);
     root.style.setProperty('--rh-error', tokens.colorError ?? semantic.status.error);
+
+    // The user's own background, over the theme's (set again above when it is cleared).
+    if (background) {
+      const { base, low, container, elevated } = surfacesFor(background, isDark);
+      root.style.setProperty('--rh-app-bg', base);
+      root.style.setProperty('--rh-glass-bg', container);
+      root.style.setProperty('--rh-glass-bg-strong', `${elevated}f2`);
+      root.style.setProperty('--rh-minimal-bg', container);
+      root.style.setProperty('--rh-minimal-bg-strong', elevated);
+      root.style.setProperty('--rh-surface-soft-gradient', `linear-gradient(135deg, ${container}, ${low})`);
+      root.style.setProperty('--rh-chain-well-bg', `linear-gradient(140deg, ${elevated}, ${container})`);
+    } else {
+      root.style.removeProperty('--rh-app-bg');
+    }
+
+    // The user's own accent: --rh-primary / --rh-accent already follow the
+    // tokens above; these feed the gradients in index.css, whose fallbacks
+    // are the theme's own purple.
+    const custom = accent ? accentVars(accent) : null;
+    const glow = accent ? `${accent}3d` : null;
+    for (const [name, value] of [
+      ['--rh-accent-from', custom?.from],
+      ['--rh-accent-to', custom?.to],
+      ['--rh-accent-hover-from', custom?.hoverFrom],
+      ['--rh-accent-hover-to', custom?.hoverTo],
+      ['--rh-on-accent', custom?.on],
+      ['--rh-primary-glow', glow],
+    ] as const) {
+      if (value) root.style.setProperty(name, value);
+      else root.style.removeProperty(name);
+    }
+    if (glow) root.style.setProperty('--rh-accent-glow', glow);
   } catch (e) {
     // ignore in environments without DOM
   }

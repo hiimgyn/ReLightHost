@@ -10,6 +10,16 @@ fn default_true() -> bool { true }
 fn default_tray_border() -> Option<String> { Some("#ffffff".into()) }
 fn default_tempo() -> f64 { crate::plugins::core::transport::TEMPO_BPM }
 
+/// Outer position and inner size in physical pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct WindowPlacement {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub maximized: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default)]
@@ -21,12 +31,9 @@ pub struct AppConfig {
     pub tray_border_color: Option<String>,
     #[serde(default = "default_true")]
     pub show_app_on_startup: bool,
-    /// No longer has an effect: every VST3/VST2/CLAP plugin is created on
-    /// the plugin host thread (see
-    /// PluginInstanceManager::load_plugins_parallel_results) and add-ons
-    /// always load in parallel. Kept so saved configs and the setting stay.
+    /// Where the main window was when it was last closed (see bootstrap::window).
     #[serde(default)]
-    pub parallel_vst3_loading: bool,
+    pub window_placement: Option<WindowPlacement>,
     /// Try WASAPI exclusive mode (lower latency) before shared mode. Off by
     /// default: exclusive mode takes the device away from every other app
     /// (no system/Discord/browser audio on that output, mic unavailable to
@@ -73,7 +80,7 @@ impl Default for AppConfig {
             minimize_to_tray: false,
             tray_border_color: default_tray_border(),
             show_app_on_startup: true,
-            parallel_vst3_loading: false,
+            window_placement: None,
             wasapi_exclusive: false,
             input_choice_settled: false,
             follow_default_input: false,
@@ -178,14 +185,17 @@ impl ConfigManager {
         Ok(())
     }
 
-    pub fn get_parallel_vst3_loading(&self) -> bool {
-        self.config.read().parallel_vst3_loading
+    pub fn get_window_placement(&self) -> Option<WindowPlacement> {
+        self.config.read().window_placement
     }
 
-    pub fn set_parallel_vst3_loading(&self, enabled: bool) -> Result<()> {
+    /// Writes the file only when the placement changed.
+    pub fn set_window_placement(&self, placement: WindowPlacement) -> Result<()> {
         let mut config = self.config.write();
-        config.parallel_vst3_loading = enabled;
-        self.save_config(&config)?;
+        if config.window_placement != Some(placement) {
+            config.window_placement = Some(placement);
+            self.save_config(&config)?;
+        }
         Ok(())
     }
 
@@ -312,20 +322,20 @@ mod tests {
     }
 
     #[test]
-    fn parallel_vst3_loading_defaults_to_false() {
-        let (_scratch, manager) = scratch_manager();
-        assert!(!manager.get_parallel_vst3_loading());
-    }
-
-    #[test]
-    fn parallel_vst3_loading_round_trips_through_disk() {
+    fn window_placement_round_trips_and_old_configs_still_load() {
         let (scratch, manager) = scratch_manager();
-        manager.set_parallel_vst3_loading(true).expect("save should succeed");
-        assert!(manager.get_parallel_vst3_loading());
+        assert_eq!(manager.get_window_placement(), None);
+        let placement = WindowPlacement { x: -1200, y: 40, width: 1300, height: 800, maximized: true };
+        manager.set_window_placement(placement).expect("save should succeed");
 
         let content = fs::read_to_string(&scratch.0).expect("config file should exist");
         let reloaded: AppConfig = serde_json::from_str(&content).expect("should parse");
-        assert!(reloaded.parallel_vst3_loading);
+        assert_eq!(reloaded.window_placement, Some(placement));
+
+        // A config from before: no placement, and the removed
+        // parallel_vst3_loading switch still in it.
+        let old: AppConfig = serde_json::from_str(r#"{"parallel_vst3_loading":true}"#).expect("should parse");
+        assert_eq!(old.window_placement, None);
     }
 
     #[test]

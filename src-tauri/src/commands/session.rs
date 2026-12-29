@@ -1,4 +1,4 @@
-use crate::{restore_session_impl, AppState, SessionRestoreResult};
+use crate::{AppState, SessionRestoreResult};
 
 /// VST3 plugin paths (file system paths, not instance ids — instances don't
 /// exist yet) that were still active when the previous run ended uncleanly.
@@ -9,6 +9,32 @@ pub fn get_startup_crash_warning() -> Vec<String> {
     crate::core::crash_marker::startup_warning()
 }
 
+/// Un-bypasses the plugins safe mode bypassed after an unclean exit.
+#[tauri::command]
+pub async fn reenable_safe_bypassed(state: tauri::State<'_, AppState>) -> Result<(), String> {
+    let state = state.inner().clone();
+    crate::core::host_thread::run(move || crate::core::session::reenable_safe_bypassed(&state)).await;
+    Ok(())
+}
+
+/// (total, loaded so far) of the startup restore: a page that loads while
+/// it runs has missed the events that count it.
+#[tauri::command]
+pub fn get_restore_progress() -> (usize, usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (total, done) = &crate::core::session::RESTORE_COUNTS;
+    (total.load(Relaxed), done.load(Relaxed))
+}
+
+/// True for the first caller in this process only: the startup notices
+/// (update, unclean exit, unreadable files) are shown once, not every time
+/// the window is reopened from the tray.
+#[tauri::command]
+pub fn claim_startup_notices() -> bool {
+    static CLAIMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    !CLAIMED.swap(true, std::sync::atomic::Ordering::SeqCst)
+}
+
 /// Settings/session/autosave files that existed but didn't parse this run,
 /// as the paths they were moved aside to (defaults were used instead).
 #[tauri::command]
@@ -16,32 +42,14 @@ pub fn get_unreadable_file_backups() -> Vec<String> {
     crate::domain::preset::unreadable_backups()
 }
 
-/// On the plugin host thread (see core::host_thread): a restore can take
-/// many seconds (plugins loading their own models) and used to freeze the
-/// window for all of it.
+/// Waits for the backend's startup (session restore, audio start — see
+/// core::session::run_startup) and returns its result; the page calls this
+/// on every load to know when the chain is ready to show.
 #[tauri::command]
-pub async fn restore_session(
-    app: tauri::AppHandle<tauri::Wry>,
-    state: tauri::State<'_, AppState>,
-) -> Result<SessionRestoreResult, String> {
-    let app_state = state.inner().clone();
-    crate::core::host_thread::run(move || restore_session_on_host(app_state, app)).await
-}
-
-fn restore_session_on_host(
-    app_state: AppState,
-    app: tauri::AppHandle<tauri::Wry>,
-) -> Result<SessionRestoreResult, String> {
-    log::info!(
-        "{} restore_session command invoked",
-        crate::core::threading::thread_prefix("cmd/session")
-    );
-    let result = restore_session_impl(&app_state, &app);
-    log::info!(
-        "{} restore_session command finished",
-        crate::core::threading::thread_prefix("cmd/session")
-    );
-    result
+pub async fn restore_session() -> Result<SessionRestoreResult, String> {
+    tauri::async_runtime::spawn_blocking(crate::core::session::wait_for_startup)
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 // ── Named presets ────────────────────────────────────────────────────────────
@@ -91,8 +99,7 @@ fn load_preset_on_host(state: &AppState, name: String) -> Result<usize, String> 
     let preset = state.preset_manager.load_preset(name.trim()).map_err(|e| e.to_string())?;
     let rate = state.audio_manager.processing_rate();
     let block = state.audio_manager.get_config().buffer_size as usize;
-    let parallel = state.config_manager.get_parallel_vst3_loading();
-    let loaded = crate::core::session::load_preset_into_chain(&state.plugin_manager, &preset, rate, block, parallel);
+    let loaded = crate::core::session::load_preset_into_chain(&state.plugin_manager, &preset, rate, block);
     crate::app_events::emit_plugin_chain_changed("preset_load", None);
     Ok(loaded)
 }
